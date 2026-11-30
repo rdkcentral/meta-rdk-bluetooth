@@ -152,7 +152,7 @@ RRECOMMENDS:${PN}-modules += "${PN}-modules-meta"
 do_install:append() {
     install -d ${D}${includedir}/wp
     install -m 0644 ${S}/lib/wp/*.h ${D}${includedir}/wp/
-    install -m 0644 ${S}/../build/lib/wp/*.h ${D}${includedir}/wp/
+    install -m 0644 ${B}/lib/wp/*.h ${D}${includedir}/wp/
 }
 
 
