@@ -4,6 +4,10 @@
 /bin/mkdir -p /opt/lib/bluetooth
 
 if [ -d /opt/secure/lib/bluetooth ]; then
-    cp -r /opt/secure/lib/bluetooth /opt/lib/ || exit $?
-    rm -r /opt/secure/lib/bluetooth
+    if cp -r /opt/secure/lib/bluetooth /opt/lib/; then
+        rm -r /opt/secure/lib/bluetooth
+    else
+        echo "bt_original_path_setup: copy /opt/secure/lib/bluetooth -> /opt/lib/ failed (rc=$?), source kept" >&2
+    fi
 fi
+exit 0
