@@ -58,7 +58,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  	update_technologies(key_file, device);
  
  	g_key_file_set_boolean(key_file, "General", "Trusted",
-@@ -650,6 +664,90 @@
+@@ -650,6 +664,128 @@
  	g_free(cb);
  }
  
@@ -77,14 +77,28 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
 + */
 +static bool device_is_xbox_controller(struct btd_device *device)
 +{
++	char addr[18];
 +	bool found = false;
 +
++	ba2str(&device->bdaddr, addr);
++
 +	if (!device->le || device->appearance != GAP_APPEARANCE_GAMEPAD ||
-+								!device->ad)
++								!device->ad) {
++		DBG("%s is not an Xbox controller candidate: le=%d appearance=0x%04x ad=%d",
++			addr, device->le, device->appearance,
++			device->ad ? 1 : 0);
 +		return false;
++	}
 +
 +	bt_ad_foreach_manufacturer_data(device->ad, find_microsoft_data,
 +								&found);
++
++	if (found)
++		info("Detected Xbox controller %s (appearance=0x%04x, Microsoft company ID)",
++			addr, device->appearance);
++	else
++		DBG("%s has Gamepad appearance but no Microsoft manufacturer data",
++			addr);
 +
 +	return found;
 +}
@@ -99,10 +113,15 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
 +static void device_set_le_alt_addr(struct btd_device *device, bool add)
 +{
 +	char addr[18], cmd[20];
++	ssize_t written;
 +	int fd;
 +
-+	if (device->le_alt_addr == add)
++	if (device->le_alt_addr == add) {
++		ba2str(&device->bdaddr, addr);
++		DBG("LE alternate address peer %s already %s", addr,
++					add ? "enabled" : "disabled");
 +		return;
++	}
 +
 +	ba2str(&device->bdaddr, addr);
 +	snprintf(cmd, sizeof(cmd), "%c%s", add ? '+' : '-', addr);
@@ -111,19 +130,24 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
 +	if (fd < 0) {
 +		/* Kernels without the parameter keep the default behaviour */
 +		if (errno == ENOENT)
-+			DBG("%s not available", LE_ALT_ADDR_PEERS_PARAM);
++			warn("%s is not available; LE alternate address remains disabled for %s",
++				LE_ALT_ADDR_PEERS_PARAM, addr);
 +		else
 +			error("Unable to open %s: %s (%d)",
 +				LE_ALT_ADDR_PEERS_PARAM, strerror(errno), errno);
 +		return;
 +	}
 +
-+	if (write(fd, cmd, strlen(cmd)) < 0) {
++	written = write(fd, cmd, strlen(cmd));
++	if (written < 0) {
 +		error("Unable to write %s to %s: %s (%d)", cmd,
 +			LE_ALT_ADDR_PEERS_PARAM, strerror(errno), errno);
++	} else if (written != (ssize_t) strlen(cmd)) {
++		error("Short write of %s to %s: %zd of %zu bytes", cmd,
++			LE_ALT_ADDR_PEERS_PARAM, written, strlen(cmd));
 +	} else {
 +		device->le_alt_addr = add;
-+		DBG("%s LE alternate address peer %s",
++		info("%s LE alternate address peer %s",
 +					add ? "Added" : "Removed", addr);
 +	}
 +
@@ -135,8 +159,22 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
 +{
 +	if (device->le_alt_addr_bonded ||
 +			(!device->le_state.bonded &&
-+					device_is_xbox_controller(device)))
++					device_is_xbox_controller(device))) {
++		char addr[18];
++
++		ba2str(&device->bdaddr, addr);
++		info("Preparing LE alternate address for %s (bonded=%d, detected=%d)",
++			addr, device->le_alt_addr_bonded,
++			!device->le_alt_addr_bonded);
 +		device_set_le_alt_addr(device, true);
++	} else {
++		char addr[18];
++
++		ba2str(&device->bdaddr, addr);
++		DBG("LE alternate address not selected for %s (already_bonded=%d, alt_bonded=%d)",
++			addr, device->le_state.bonded,
++			device->le_alt_addr_bonded);
++	}
 +}
 +
 +/* Drop the entry unless a bond was made using the alternate address. */
@@ -149,7 +187,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  static void device_free(gpointer user_data)
  {
  	struct btd_device *device = user_data;
-@@ -668,6 +766,8 @@
+@@ -668,6 +804,8 @@
  
  	gatt_db_unref(device->db);
  
@@ -158,7 +196,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  	bt_ad_unref(device->ad);
  
  	if (device->tmp_records)
-@@ -2484,8 +2584,10 @@
+@@ -2484,8 +2622,10 @@
  	if (bonding->retry_timer)
  		g_source_remove(bonding->retry_timer);
  
@@ -170,7 +208,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  
  	g_free(bonding);
  }
-@@ -2560,6 +2662,9 @@
+@@ -2560,6 +2700,9 @@
  	 * this in the ATT connect callback)
  	 */
  	if (bdaddr_type != BDADDR_BREDR) {
@@ -180,13 +218,17 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  		if (!state->connected && btd_le_connect_before_pairing())
  			err = device_connect_le(device);
  		else
-@@ -3081,6 +3186,13 @@
+@@ -3081,6 +3224,17 @@
  	device->trusted = g_key_file_get_boolean(key_file, "General",
  							"Trusted", NULL);
  
 +	/* Bonded using the LE alternate address, keep using it */
 +	if (device->le && g_key_file_get_boolean(key_file, "General",
 +						"LEAltAddress", NULL)) {
++		char addr[18];
++
++		ba2str(&device->bdaddr, addr);
++		info("Restoring LE alternate address bond for %s", addr);
 +		device->le_alt_addr_bonded = true;
 +		device_set_le_alt_addr(device, true);
 +	}
@@ -194,7 +236,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  	/* Load device blocked */
  	blocked = g_key_file_get_boolean(key_file, "General", "Blocked", NULL);
  	if (blocked)
-@@ -4165,6 +4277,9 @@
+@@ -4165,6 +4319,9 @@
  							device->bdaddr_type);
  	}
  
@@ -204,7 +246,7 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  	device->bredr_state.paired = false;
  	device->le_state.paired = false;
  
-@@ -5172,6 +5287,8 @@
+@@ -5172,6 +5329,8 @@
  
  	DBG("Connection attempt to: %s", addr);
  
@@ -213,12 +255,16 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
  	if (dev->le_state.paired)
  		sec_level = BT_IO_SEC_MEDIUM;
  	else
-@@ -5692,6 +5809,12 @@
+@@ -5692,6 +5851,16 @@
  
  	device_auth_req_free(device);
  
 +	if (bdaddr_type != BDADDR_BREDR && device->le_alt_addr &&
 +					!device->le_alt_addr_bonded) {
++		char addr[18];
++
++		ba2str(&device->bdaddr, addr);
++		info("Persisting LE alternate address bond for %s", addr);
 +		device->le_alt_addr_bonded = true;
 +		store_device_info(device);
 +	}
