@@ -1,0 +1,228 @@
+#########################################################################
+Date: Dec 1, 2026
+Subject: Use the LE alternate address for Xbox controllers
+
+Xbox Wireless Controller firmware 5.9 (045E:0B13:0509) pairs, completes
+GATT/HoG setup and then never sends HID input, dropping the link after
+about two minutes, unless bits 7:6 of the least significant byte of the
+central's address are 0b10. The kernel can use a derived random static
+address with that pattern for listed peers only
+(/sys/module/bluetooth/parameters/le_alt_addr_peers).
+
+Before the first LE connection to an unbonded device that advertises the
+Gamepad appearance and Microsoft manufacturer data, add it to that list.
+When bonding succeeds, store "LEAltAddress=true" in the device info file
+and re-add the device at every start so reconnections keep using the
+address the bond was made with. The entry is removed when bonding fails
+or the device is removed. Devices bonded before this change, all other
+devices and kernels without the parameter are not affected.
+
+Source: COMCAST
+Upstream-Status: Inappropriate [device specific workaround]
+Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
+#########################################################################
+--- a/src/device.c
++++ b/src/device.c
+@@ -102,6 +102,10 @@
+ #define XBOX_GEN4_UNSUPPORT_MODALIAS "usb:v045Ep0B13d0509"
+ #define XBOX_GEN4_UNSUPPORT_MODALIAS_501 "usb:v045Ep0B13d0501"
+ 
++#define LE_ALT_ADDR_PEERS_PARAM	"/sys/module/bluetooth/parameters/le_alt_addr_peers"
++#define MICROSOFT_COMPANY_ID	0x0006
++#define GAP_APPEARANCE_GAMEPAD	0x03c4
++
+ static DBusConnection *dbus_conn = NULL;
+ static unsigned service_state_cb_id;
+ 
+@@ -272,6 +276,9 @@
+ 
+ 	GIOChannel	*att_io;
+ 	guint		store_id;
++
++	bool		le_alt_addr;		/* In LE_ALT_ADDR_PEERS_PARAM */
++	bool		le_alt_addr_bonded;	/* Bonded using that address */
+ };
+ 
+ static const uint16_t uuid_list[] = {
+@@ -419,6 +426,13 @@
+ 		g_key_file_remove_key(key_file, "General", "Appearance", NULL);
+ 	}
+ 
++	if (device->le_alt_addr_bonded)
++		g_key_file_set_boolean(key_file, "General", "LEAltAddress",
++									TRUE);
++	else
++		g_key_file_remove_key(key_file, "General", "LEAltAddress",
++									NULL);
++
+ 	update_technologies(key_file, device);
+ 
+ 	g_key_file_set_boolean(key_file, "General", "Trusted",
+@@ -650,6 +664,90 @@
+ 	g_free(cb);
+ }
+ 
++static void find_microsoft_data(void *data, void *user_data)
++{
++	struct bt_ad_manufacturer_data *md = data;
++	bool *found = user_data;
++
++	if (md->manufacturer_id == MICROSOFT_COMPANY_ID)
++		*found = true;
++}
++
++/* Xbox Wireless Controllers advertise the Gamepad appearance together with
++ * Microsoft manufacturer data. The firmware version is only known after
++ * connecting, so every Xbox controller is matched here.
++ */
++static bool device_is_xbox_controller(struct btd_device *device)
++{
++	bool found = false;
++
++	if (!device->le || device->appearance != GAP_APPEARANCE_GAMEPAD ||
++								!device->ad)
++		return false;
++
++	bt_ad_foreach_manufacturer_data(device->ad, find_microsoft_data,
++								&found);
++
++	return found;
++}
++
++/* Xbox Wireless Controller firmware 5.9 (045E:0B13:0509) never sends HID
++ * input unless bits 7:6 of the least significant byte of the central's
++ * address are 0b10. Listing the peer in the kernel makes LE connections to
++ * it, and only to it, use a random static address derived from the public
++ * address with that pattern. The bond is made with that address, so the
++ * peer must stay listed for as long as the bond exists.
++ */
++static void device_set_le_alt_addr(struct btd_device *device, bool add)
++{
++	char addr[18], cmd[20];
++	int fd;
++
++	if (device->le_alt_addr == add)
++		return;
++
++	ba2str(&device->bdaddr, addr);
++	snprintf(cmd, sizeof(cmd), "%c%s", add ? '+' : '-', addr);
++
++	fd = open(LE_ALT_ADDR_PEERS_PARAM, O_WRONLY | O_CLOEXEC);
++	if (fd < 0) {
++		/* Kernels without the parameter keep the default behaviour */
++		if (errno == ENOENT)
++			DBG("%s not available", LE_ALT_ADDR_PEERS_PARAM);
++		else
++			error("Unable to open %s: %s (%d)",
++				LE_ALT_ADDR_PEERS_PARAM, strerror(errno), errno);
++		return;
++	}
++
++	if (write(fd, cmd, strlen(cmd)) < 0) {
++		error("Unable to write %s to %s: %s (%d)", cmd,
++			LE_ALT_ADDR_PEERS_PARAM, strerror(errno), errno);
++	} else {
++		device->le_alt_addr = add;
++		DBG("%s LE alternate address peer %s",
++					add ? "Added" : "Removed", addr);
++	}
++
++	close(fd);
++}
++
++/* Called before an LE connection that may lead to bonding is started. */
++static void device_prepare_le_alt_addr(struct btd_device *device)
++{
++	if (device->le_alt_addr_bonded ||
++			(!device->le_state.bonded &&
++					device_is_xbox_controller(device)))
++		device_set_le_alt_addr(device, true);
++}
++
++/* Drop the entry unless a bond was made using the alternate address. */
++static void device_release_le_alt_addr(struct btd_device *device)
++{
++	if (!device->le_alt_addr_bonded)
++		device_set_le_alt_addr(device, false);
++}
++
+ static void device_free(gpointer user_data)
+ {
+ 	struct btd_device *device = user_data;
+@@ -668,6 +766,8 @@
+ 
+ 	gatt_db_unref(device->db);
+ 
++	device_release_le_alt_addr(device);
++
+ 	bt_ad_unref(device->ad);
+ 
+ 	if (device->tmp_records)
+@@ -2484,8 +2584,10 @@
+ 	if (bonding->retry_timer)
+ 		g_source_remove(bonding->retry_timer);
+ 
+-	if (bonding->device)
++	if (bonding->device) {
++		device_release_le_alt_addr(bonding->device);
+ 		bonding->device->bonding = NULL;
++	}
+ 
+ 	g_free(bonding);
+ }
+@@ -2560,6 +2662,9 @@
+ 	 * this in the ATT connect callback)
+ 	 */
+ 	if (bdaddr_type != BDADDR_BREDR) {
++		if (!state->connected)
++			device_prepare_le_alt_addr(device);
++
+ 		if (!state->connected && btd_le_connect_before_pairing())
+ 			err = device_connect_le(device);
+ 		else
+@@ -3081,6 +3186,13 @@
+ 	device->trusted = g_key_file_get_boolean(key_file, "General",
+ 							"Trusted", NULL);
+ 
++	/* Bonded using the LE alternate address, keep using it */
++	if (device->le && g_key_file_get_boolean(key_file, "General",
++						"LEAltAddress", NULL)) {
++		device->le_alt_addr_bonded = true;
++		device_set_le_alt_addr(device, true);
++	}
++
+ 	/* Load device blocked */
+ 	blocked = g_key_file_get_boolean(key_file, "General", "Blocked", NULL);
+ 	if (blocked)
+@@ -4165,6 +4277,9 @@
+ 							device->bdaddr_type);
+ 	}
+ 
++	device->le_alt_addr_bonded = false;
++	device_set_le_alt_addr(device, false);
++
+ 	device->bredr_state.paired = false;
+ 	device->le_state.paired = false;
+ 
+@@ -5172,6 +5287,8 @@
+ 
+ 	DBG("Connection attempt to: %s", addr);
+ 
++	device_prepare_le_alt_addr(dev);
++
+ 	if (dev->le_state.paired)
+ 		sec_level = BT_IO_SEC_MEDIUM;
+ 	else
+@@ -5692,6 +5809,12 @@
+ 
+ 	device_auth_req_free(device);
+ 
++	if (bdaddr_type != BDADDR_BREDR && device->le_alt_addr &&
++					!device->le_alt_addr_bonded) {
++		device->le_alt_addr_bonded = true;
++		store_device_info(device);
++	}
++
+ 	/* If we're already paired nothing more is needed */
+ 	if (state->paired)
+ 		return;
