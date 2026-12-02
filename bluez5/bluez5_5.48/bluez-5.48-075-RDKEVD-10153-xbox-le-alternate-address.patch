@@ -23,9 +23,9 @@ Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
 #########################################################################
 --- a/src/device.c
 +++ b/src/device.c
-@@ -102,6 +102,10 @@
- #define XBOX_GEN4_UNSUPPORT_MODALIAS "usb:v045Ep0B13d0509"
- #define XBOX_GEN4_UNSUPPORT_MODALIAS_501 "usb:v045Ep0B13d0501"
+@@ -98,6 +98,10 @@
+ #define GATT_INCLUDE_UUID_STR "2802"
+ #define GATT_CHARAC_UUID_STR "2803"
  
 +#define LE_ALT_ADDR_PEERS_PARAM	"/sys/module/bluetooth/parameters/le_alt_addr_peers"
 +#define MICROSOFT_COMPANY_ID	0x0006
