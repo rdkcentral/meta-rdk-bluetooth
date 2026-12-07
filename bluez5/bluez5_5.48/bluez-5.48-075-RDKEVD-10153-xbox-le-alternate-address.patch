@@ -1,4 +1,4 @@
-From cecacfeca5d54fdde49d8466db1bed8d42703ac5 Mon Sep 17 00:00:00 2001
+From 92395ef758d38d3033e2e511071f9ca74b151574 Mon Sep 17 00:00:00 2001
 From: Copilot <223556219+Copilot@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 17:56:03 +0000
 Subject: [PATCH] bluez: manage LE alternate address over mgmt
@@ -8,8 +8,8 @@ Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
  lib/mgmt.h    |   9 +
  src/adapter.c |   5 +
  src/adapter.h |   2 +
- src/device.c  | 443 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 4 files changed, 451 insertions(+), 8 deletions(-)
+ src/device.c  | 462 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 470 insertions(+), 8 deletions(-)
 
 diff --git a/lib/mgmt.h b/lib/mgmt.h
 index 0e05179..efed785 100644
@@ -65,7 +65,7 @@ index 8529ec1..12eacc7 100644
  typedef void (*adapter_cb) (struct btd_adapter *adapter, gpointer user_data);
  
 diff --git a/src/device.c b/src/device.c
-index 72e5479..4ffc371 100644
+index 72e5479..1a85cec 100644
 --- a/src/device.c
 +++ b/src/device.c
 @@ -57,6 +57,7 @@
@@ -110,13 +110,14 @@ index 72e5479..4ffc371 100644
  typedef enum {
  	AUTH_TYPE_PINCODE,
  	AUTH_TYPE_PASSKEY,
-@@ -272,6 +288,13 @@ struct btd_device {
+@@ -272,6 +288,14 @@ struct btd_device {
  
  	GIOChannel	*att_io;
  	guint		store_id;
 +
 +	bool		le_alt_addr;
 +	bool		le_alt_addr_bonded;
++	bool		le_alt_addr_connection;
 +	bool		le_alt_addr_pending;
 +	bool		le_alt_addr_connect_pending;
 +	unsigned int	le_alt_addr_connect_generation;
@@ -124,7 +125,7 @@ index 72e5479..4ffc371 100644
  };
  
  static const uint16_t uuid_list[] = {
-@@ -283,6 +306,8 @@ static const uint16_t uuid_list[] = {
+@@ -283,6 +307,8 @@ static const uint16_t uuid_list[] = {
  
  static int device_browse_gatt(struct btd_device *device, DBusMessage *msg);
  static int device_browse_sdp(struct btd_device *device, DBusMessage *msg);
@@ -133,7 +134,7 @@ index 72e5479..4ffc371 100644
  
  static struct bearer_state *get_state(struct btd_device *dev,
  							uint8_t bdaddr_type)
-@@ -386,6 +411,7 @@ static gboolean store_device_info_cb(gpointer user_data)
+@@ -386,6 +412,7 @@ static gboolean store_device_info_cb(gpointer user_data)
  	char class[9];
  	char **uuids = NULL;
  	gsize length = 0;
@@ -141,7 +142,7 @@ index 72e5479..4ffc371 100644
  
  	device->store_id = 0;
  
-@@ -419,6 +445,13 @@ static gboolean store_device_info_cb(gpointer user_data)
+@@ -419,6 +446,13 @@ static gboolean store_device_info_cb(gpointer user_data)
  		g_key_file_remove_key(key_file, "General", "Appearance", NULL);
  	}
  
@@ -155,7 +156,7 @@ index 72e5479..4ffc371 100644
  	update_technologies(key_file, device);
  
  	g_key_file_set_boolean(key_file, "General", "Trusted",
-@@ -462,7 +495,11 @@ static gboolean store_device_info_cb(gpointer user_data)
+@@ -462,7 +496,11 @@ static gboolean store_device_info_cb(gpointer user_data)
  	create_file(filename, S_IRUSR | S_IWUSR);
  
  	str = g_key_file_to_data(key_file, &length, NULL);
@@ -168,7 +169,7 @@ index 72e5479..4ffc371 100644
  	g_free(str);
  
  	g_key_file_free(key_file);
-@@ -650,6 +687,210 @@ static void svc_dev_remove(gpointer user_data)
+@@ -650,6 +688,210 @@ static void svc_dev_remove(gpointer user_data)
  	g_free(cb);
  }
  
@@ -379,7 +380,7 @@ index 72e5479..4ffc371 100644
  static void device_free(gpointer user_data)
  {
  	struct btd_device *device = user_data;
-@@ -1400,6 +1641,7 @@ static void bonding_request_cancel(struct bonding_req *bonding)
+@@ -1400,6 +1642,7 @@ static void bonding_request_cancel(struct bonding_req *bonding)
  	struct btd_device *device = bonding->device;
  	struct btd_adapter *adapter = device->adapter;
  
@@ -387,7 +388,7 @@ index 72e5479..4ffc371 100644
  	adapter_cancel_bonding(adapter, &device->bdaddr, device->bdaddr_type);
  }
  
-@@ -1413,6 +1655,15 @@ void device_request_disconnect(struct btd_device *device, DBusMessage *msg)
+@@ -1413,6 +1656,16 @@ void device_request_disconnect(struct btd_device *device, DBusMessage *msg)
  	if (device->bonding)
  		bonding_request_cancel(device->bonding);
  
@@ -399,11 +400,12 @@ index 72e5479..4ffc371 100644
 +	if (!device->le_alt_addr_bonded &&
 +	    (device->le_alt_addr || device->le_alt_addr_pending))
 +		device_set_le_alt_addr(device, false, NULL, NULL);
++	device->le_alt_addr_connection = false;
 +
  	if (device->browse)
  		browse_request_cancel(device->browse);
  
-@@ -1497,7 +1748,31 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
+@@ -1497,7 +1750,31 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
  		return;
  	}
  
@@ -436,7 +438,16 @@ index 72e5479..4ffc371 100644
  	adapter_auto_connect_add(device->adapter, device);
  
  	if (device->attrib) {
-@@ -1932,11 +2207,13 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
+@@ -1924,6 +2201,8 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
+ 
+ 		if (dev->le_state.connected)
+ 			return dbus_message_new_method_return(msg);
++		if (dev->connect)
++			return btd_error_in_progress(msg);
+ 
+ 		btd_device_set_temporary(dev, false);
+ 
+@@ -1932,11 +2211,13 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
  			device_set_auto_connect(dev, TRUE);
  		}
  
@@ -453,12 +464,13 @@ index 72e5479..4ffc371 100644
  
  		return NULL;
  	}
-@@ -2484,12 +2761,55 @@ static void bonding_request_free(struct bonding_req *bonding)
+@@ -2484,12 +2765,58 @@ static void bonding_request_free(struct bonding_req *bonding)
  	if (bonding->retry_timer)
  		g_source_remove(bonding->retry_timer);
  
 -	if (bonding->device)
 +	if (bonding->device) {
++		bonding->device->le_alt_addr_connection = false;
 +		if (!bonding->device->le_alt_addr_bonded)
 +			device_set_le_alt_addr(bonding->device, false, NULL,
 +								NULL);
@@ -487,6 +499,8 @@ index 72e5479..4ffc371 100644
 +	}
 +
 +	if (err == 0) {
++		device->le_alt_addr_connection =
++					device_wants_le_alt_addr(device);
 +		err = adapter_create_bonding(device->adapter, &device->bdaddr,
 +					     device->bdaddr_type, data->io_cap);
 +		g_free(data);
@@ -510,7 +524,7 @@ index 72e5479..4ffc371 100644
  static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
  								void *data)
  {
-@@ -2562,10 +2882,24 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+@@ -2562,10 +2889,24 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
  	if (bdaddr_type != BDADDR_BREDR) {
  		if (!state->connected && btd_le_connect_before_pairing())
  			err = device_connect_le(device);
@@ -536,7 +550,7 @@ index 72e5479..4ffc371 100644
  	} else {
  		err = adapter_create_bonding(adapter, &device->bdaddr,
  							BDADDR_BREDR, io_cap);
-@@ -3081,6 +3415,22 @@ next:
+@@ -3081,6 +3422,22 @@ next:
  	device->trusted = g_key_file_get_boolean(key_file, "General",
  							"Trusted", NULL);
  
@@ -559,7 +573,7 @@ index 72e5479..4ffc371 100644
  	/* Load device blocked */
  	blocked = g_key_file_get_boolean(key_file, "General", "Blocked", NULL);
  	if (blocked)
-@@ -4165,6 +4515,9 @@ static void device_remove_stored(struct btd_device *device)
+@@ -4165,6 +4522,9 @@ static void device_remove_stored(struct btd_device *device)
  							device->bdaddr_type);
  	}
  
@@ -569,7 +583,15 @@ index 72e5479..4ffc371 100644
  	device->bredr_state.paired = false;
  	device->le_state.paired = false;
  
-@@ -5156,7 +5509,7 @@ done:
+@@ -5134,6 +5494,7 @@ static void att_connect_cb(GIOChannel *io, GError *gerr, gpointer user_data)
+ 					device->bdaddr_type, io_cap);
+ done:
+ 	if (device->bonding && err < 0) {
++		device->le_alt_addr_connection = false;
+ 		reply = btd_error_failed(device->bonding->msg, strerror(-err));
+ 		g_dbus_send_message(dbus_conn, reply);
+ 		bonding_request_cancel(device->bonding);
+@@ -5156,7 +5517,7 @@ done:
  	}
  }
  
@@ -578,7 +600,15 @@ index 72e5479..4ffc371 100644
  {
  	struct btd_adapter *adapter = dev->adapter;
  	BtIOSecLevel sec_level;
-@@ -5215,6 +5568,65 @@ int device_connect_le(struct btd_device *dev)
+@@ -5195,6 +5556,7 @@ int device_connect_le(struct btd_device *dev)
+ 			BT_IO_OPT_INVALID);
+ 
+ 	if (io == NULL) {
++		dev->le_alt_addr_connection = false;
+ 		if (dev->bonding) {
+ 			DBusMessage *reply = btd_error_failed(
+ 					dev->bonding->msg, gerr->message);
+@@ -5215,6 +5577,72 @@ int device_connect_le(struct btd_device *dev)
  	return 0;
  }
  
@@ -599,6 +629,9 @@ index 72e5479..4ffc371 100644
 +	g_free(generation);
 +	device->le_alt_addr_connect_pending = false;
 +
++	if (err == 0)
++		device->le_alt_addr_connection =
++					device_wants_le_alt_addr(device);
 +	if (err == 0)
 +		err = device_connect_le_now(device);
 +	if (err == 0)
@@ -625,12 +658,16 @@ index 72e5479..4ffc371 100644
 +	unsigned int *generation;
 +	bool enabled;
 +
-+	if (device->att_io || device->le_alt_addr_connect_pending)
++	if (device->att_io)
 +		return -EALREADY;
++	if (device->le_alt_addr_connect_pending)
++		return 0;
 +
 +	enabled = device_wants_le_alt_addr(device);
 +	if (device->le_alt_addr == enabled &&
 +	    !device->le_alt_addr_pending)
++		device->le_alt_addr_connection =
++					device_wants_le_alt_addr(device);
 +		return device_connect_le_now(device);
 +
 +	device->le_alt_addr_connect_pending = true;
@@ -644,12 +681,13 @@ index 72e5479..4ffc371 100644
  static struct browse_req *browse_request_new(struct btd_device *device,
  							uint8_t type,
  							DBusMessage *msg)
-@@ -5692,6 +6104,21 @@ void device_bonding_complete(struct btd_device *device, uint8_t bdaddr_type,
+@@ -5692,6 +6120,24 @@ void device_bonding_complete(struct btd_device *device, uint8_t bdaddr_type,
  
  	device_auth_req_free(device);
  
 +	/* Persist the source-address policy only after SMP reported success. */
 +	if (bdaddr_type != BDADDR_BREDR && device->le_alt_addr &&
++	    device->le_alt_addr_connection &&
 +	    !device->le_alt_addr_bonded) {
 +		char addr[18];
 +
@@ -662,6 +700,8 @@ index 72e5479..4ffc371 100644
 +		}
 +		store_device_info_cb(device);
 +	}
++
++	device->le_alt_addr_connection = false;
 +
  	/* If we're already paired nothing more is needed */
  	if (state->paired)
