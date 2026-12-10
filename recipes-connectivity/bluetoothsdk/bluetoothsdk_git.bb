@@ -4,8 +4,8 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=175792518e4ac015ab6696d16c4f607e"
 
 DEPENDS = "cmake-native breakpad breakpad-wrapper bluez5 glib-2.0 sdbus-c++ pipewire wireplumber"
 RDEPENDS:${PN} = "bluez5 sdbus-c++ pipewire wireplumber"
-SRC_URI = "git://github.com/rdkcentral/bluetooth-sdk.git;protocol=https;branch=develop"
-SRCREV = "0016f819a2a515d0180f6a2bd83c317ce2973f13"
+SRC_URI = "git://github.com/rdkcentral/bluetooth-sdk.git;protocol=https;branch=RDK-62573-1"
+SRCREV = "1126ad3647c1b7e08e20ab6174b14e16318780c5"
 S = "${WORKDIR}/git"
 
 CFLAGS:append = " -I${STAGING_INCDIR} "
@@ -14,6 +14,8 @@ CFLAGS:append = " -I${STAGING_INCDIR} "
 
 EXTRA_OECMAKE_BUILD = ""
 EXTRA_OECMAKE += "-DWITH_CLI=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=\$ORIGIN/../../lib/bluetoothsdk -DAUDIO_SUPPORT=ON"
+# On by default, off when disable_unsupported_gamepad is in DISTRO_FEATURES.
+EXTRA_OECMAKE += "${@bb.utils.contains('DISTRO_FEATURES', 'disable_unsupported_gamepad', '-DBT_UNSUPPORTED_GAMEPAD=OFF', '-DBT_UNSUPPORTED_GAMEPAD=ON', d)}"
 
 inherit cmake externalsrc breakpad-wrapper pkgconfig
 
