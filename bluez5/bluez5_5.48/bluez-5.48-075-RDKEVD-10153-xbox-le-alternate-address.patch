@@ -320,7 +320,7 @@ index 72e5479..1a85cec 100644
 +			sizeof(cp), &cp, le_alt_addr_complete, request,
 +			le_alt_addr_request_destroy);
 +	if (!id) {
-+		device->le_alt_addr_pending = false;
++		/* Keep the head pending until its destroy callback removes it. */
 +		request->destroy = NULL;
 +		if (request->callback)
 +			request->callback(device, -EIO, request->user_data);
@@ -632,7 +632,7 @@ index 72e5479..1a85cec 100644
  		if (dev->bonding) {
  			DBusMessage *reply = btd_error_failed(
  					dev->bonding->msg, gerr->message);
-@@ -5215,6 +5585,76 @@ int device_connect_le(struct btd_device *dev)
+@@ -5215,6 +5585,80 @@ int device_connect_le(struct btd_device *dev)
  	return 0;
  }
  
@@ -676,6 +676,9 @@ index 72e5479..1a85cec 100644
 +	}
 +
 +	if (device->bonding) {
++		reply = btd_error_failed(device->bonding->msg,
++					 strerror(-err));
++		g_dbus_send_message(dbus_conn, reply);
 +		bonding_request_cancel(device->bonding);
 +		bonding_request_free(device->bonding);
 +	}
@@ -693,10 +696,11 @@ index 72e5479..1a85cec 100644
 +
 +	enabled = device_wants_le_alt_addr(device);
 +	if (device->le_alt_addr == enabled &&
-+	    !device->le_alt_addr_pending)
++	    !device->le_alt_addr_pending) {
 +		device->le_alt_addr_connection =
 +					device_wants_le_alt_addr(device);
 +		return device_connect_le_now(device);
++	}
 +
 +	device->le_alt_addr_connect_pending = true;
 +	generation = g_new(unsigned int, 1);
