@@ -31,6 +31,7 @@ SRC_URI += "file://0001-bluetooth_service_in_generic.patch \
     file://0034-migrate_ble_pairing_data_to_securePath.patch \
     file://bt_secure_path_setup.sh \
     file://0035-btmgmt-shell-noninteractive-stdin-fix.patch \
+    file://0037-device-Allow-pairing-with-an-already-paired-device.patch \
     "
 
 # Removed testtools package as it has a depedncy with python
