@@ -8,8 +8,8 @@ Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
  lib/mgmt.h    |   9 +
  src/adapter.c |   5 +
  src/adapter.h |   2 +
- src/device.c  | 462 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 4 files changed, 470 insertions(+), 8 deletions(-)
+ src/device.c  | 490 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 490 insertions(+), 8 deletions(-)
 
 diff --git a/lib/mgmt.h b/lib/mgmt.h
 index 0e05179..efed785 100644
@@ -169,7 +169,7 @@ index 72e5479..1a85cec 100644
  	g_free(str);
  
  	g_key_file_free(key_file);
-@@ -650,6 +688,210 @@ static void svc_dev_remove(gpointer user_data)
+@@ -650,6 +688,222 @@ static void svc_dev_remove(gpointer user_data)
  	g_free(cb);
  }
  
@@ -257,8 +257,9 @@ index 72e5479..1a85cec 100644
 +	} else {
 +		err = 0;
 +		device->le_alt_addr = request->enabled;
-+		info("%s LE alternate address for %s",
-+		     request->enabled ? "Enabled" : "Disabled", addr);
++		if (request->enabled)
++			info("LE random-static address policy active for %s",
++			     addr);
 +	}
 +
 +	request->destroy = NULL;
@@ -309,6 +310,9 @@ index 72e5479..1a85cec 100644
 +	cp.addr.type = device->bdaddr_type;
 +	cp.enabled = request->enabled;
 +
++	if (request->enabled)
++		DBG("Requesting LE random-static address policy for %s", device_get_path(device));
++
 +	device->le_alt_addr_pending = true;
 +	btd_device_ref(device);
 +	id = mgmt_send(mgmt, MGMT_OP_SET_LE_ALT_ADDR,
@@ -353,6 +357,12 @@ index 72e5479..1a85cec 100644
 +
 +static bool device_wants_le_alt_addr(struct btd_device *device)
 +{
++	/* Keep the address policy of the active pairing connection until SMP
++	 * completion marks the bond as persistent.
++	 */
++	if (device->le_alt_addr_connection)
++		return true;
++
 +	/* The local address cannot be changed on an established link. */
 +	if (device->le_state.connected && !device->le_alt_addr_bonded)
 +		return false;
@@ -369,10 +379,12 @@ index 72e5479..1a85cec 100644
 +	bool enabled = device_wants_le_alt_addr(device);
 +	char addr[18];
 +
-+	ba2str(&device->bdaddr, addr);
-+	DBG("Preparing LE alternate address for %s: requested=%d bonded=%d current=%d pending=%d",
-+	    addr, enabled, device->le_alt_addr_bonded,
-+	    device->le_alt_addr, device->le_alt_addr_pending);
++	if (enabled) {
++		ba2str(&device->bdaddr, addr);
++		DBG("Preparing LE random-static address for %s: bonded=%d current=%d pending=%d",
++		    addr, device->le_alt_addr_bonded, device->le_alt_addr,
++		    device->le_alt_addr_pending);
++	}
 +
 +	return device_set_le_alt_addr(device, enabled, callback, user_data);
 +}
@@ -388,7 +400,7 @@ index 72e5479..1a85cec 100644
  	adapter_cancel_bonding(adapter, &device->bdaddr, device->bdaddr_type);
  }
  
-@@ -1413,6 +1656,16 @@ void device_request_disconnect(struct btd_device *device, DBusMessage *msg)
+@@ -1413,6 +1656,20 @@ void device_request_disconnect(struct btd_device *device, DBusMessage *msg)
  	if (device->bonding)
  		bonding_request_cancel(device->bonding);
  
@@ -396,6 +408,10 @@ index 72e5479..1a85cec 100644
 +		device->le_alt_addr_connect_generation++;
 +		device->le_alt_addr_connect_pending = false;
 +	}
++
++	if (device->le_alt_addr_bonded || device->le_alt_addr)
++		info("Disconnecting %s with LE random-static bond policy preserved",
++		     device_get_path(device));
 +
 +	if (!device->le_alt_addr_bonded &&
 +	    (device->le_alt_addr || device->le_alt_addr_pending))
@@ -405,7 +421,7 @@ index 72e5479..1a85cec 100644
  	if (device->browse)
  		browse_request_cancel(device->browse);
  
-@@ -1497,7 +1750,31 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
+@@ -1497,7 +1750,35 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
  		return;
  	}
  
@@ -423,6 +439,10 @@ index 72e5479..1a85cec 100644
 +
 +	ba2str(&device->bdaddr, addr);
 +
++	if (device->le_alt_addr_bonded || device->le_alt_addr)
++		info("LE random-static auto-connect policy result for %s (error=%d)",
++		     addr, err);
++
 +	if (err < 0) {
 +		error("Not enabling auto-connect for %s: alternate-address policy failed (%d)",
 +		      addr, -err);
@@ -438,7 +458,7 @@ index 72e5479..1a85cec 100644
  	adapter_auto_connect_add(device->adapter, device);
  
  	if (device->attrib) {
-@@ -1924,6 +2201,8 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
+@@ -1924,6 +2205,12 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
  
  		if (dev->le_state.connected)
  			return dbus_message_new_method_return(msg);
@@ -446,6 +466,10 @@ index 72e5479..1a85cec 100644
 +			return btd_error_in_progress(msg);
  
  		btd_device_set_temporary(dev, false);
++
++		if (device_wants_le_alt_addr(dev))
++			info("Manual connect requested for %s using LE random-static address",
++			     dev->path);
  
 @@ -1932,11 +2211,13 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
  			device_set_auto_connect(dev, TRUE);
@@ -608,7 +632,7 @@ index 72e5479..1a85cec 100644
  		if (dev->bonding) {
  			DBusMessage *reply = btd_error_failed(
  					dev->bonding->msg, gerr->message);
-@@ -5215,6 +5577,72 @@ int device_connect_le(struct btd_device *dev)
+@@ -5215,6 +5585,76 @@ int device_connect_le(struct btd_device *dev)
  	return 0;
  }
  
@@ -628,6 +652,10 @@ index 72e5479..1a85cec 100644
 +
 +	g_free(generation);
 +	device->le_alt_addr_connect_pending = false;
++
++	if (device->le_alt_addr || device->le_alt_addr_bonded)
++		info("LE random-static connect policy ready for %s (error=%d)",
++		     device_get_path(device), err);
 +
 +	if (err == 0)
 +		device->le_alt_addr_connection =
