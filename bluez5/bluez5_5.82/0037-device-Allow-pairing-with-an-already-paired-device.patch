@@ -1,0 +1,183 @@
+From bda725141c79f64d79391f7bb8d9a86940a78c17 Mon Sep 17 00:00:00 2001
+From: Bharatesha Gouda M Patil <bgoudampatil.ext@libertyglobal.com>
+Date: Fri, 11 Dec 2026 10:04:55 +0000
+Subject: [PATCH] device: Allow pairing with an already paired device
+
+pair_device() returns the AlreadyExists error when the device is
+already bonded, so the remote cannot be paired again.
+
+When the LE state of the device is paired, remove its stored pairing
+first with the new btd_adapter_remove_device1() and device_remove1().
+They cancel the pending bonding and drop the stored keys, but keep the
+device object, and pairing then continues. The AlreadyExists return is
+removed. A device that is not paired over LE is marked as not
+temporary, as before.
+
+Upstream-Status: Pending
+Signed-off-by: Bharatesha Gouda M Patil <bgoudampatil.ext@libertyglobal.com>
+---
+ src/adapter.c | 29 +++++++++++++++++++++++++
+ src/adapter.h |  2 ++
+ src/device.c  | 60 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ src/device.h  |  1 +
+ 4 files changed, 87 insertions(+), 5 deletions(-)
+
+diff --git a/src/adapter.c b/src/adapter.c
+index d391570..0f5d608 100644
+--- a/src/adapter.c
++++ b/src/adapter.c
+@@ -1445,6 +1445,35 @@ void btd_adapter_remove_device(struct btd_adapter *adapter,
+ 	device_remove(dev, TRUE);
+ }
+ 
++void btd_adapter_remove_device1(struct btd_adapter *adapter,
++				struct btd_device *dev)
++{
++	GList *l;
++
++	adapter->connections = g_slist_remove(adapter->connections, dev);
++
++	if (adapter->connect_le == dev)
++		adapter->connect_le = NULL;
++
++	l = adapter->auths->head;
++	while (l != NULL) {
++		struct service_auth *auth = l->data;
++		GList *next = g_list_next(l);
++
++		if (auth->device != dev) {
++			l = next;
++			continue;
++		}
++
++		g_queue_delete_link(adapter->auths, l);
++		l = next;
++
++		service_auth_cancel(auth);
++	}
++
++	device_remove1(dev, TRUE);
++}
++
+ struct btd_device *btd_adapter_get_device(struct btd_adapter *adapter,
+ 					const bdaddr_t *addr,
+ 					uint8_t addr_type)
+diff --git a/src/adapter.h b/src/adapter.h
+index 8dfbe76..4d84758 100644
+--- a/src/adapter.h
++++ b/src/adapter.h
+@@ -76,6 +76,8 @@ uint32_t btd_adapter_get_class(struct btd_adapter *adapter);
+ const char *btd_adapter_get_name(struct btd_adapter *adapter);
+ void btd_adapter_remove_device(struct btd_adapter *adapter,
+ 				struct btd_device *dev);
++void btd_adapter_remove_device1(struct btd_adapter *adapter,
++				struct btd_device *dev);
+ struct btd_device *btd_adapter_get_device(struct btd_adapter *adapter,
+ 					const bdaddr_t *addr,
+ 					uint8_t addr_type);
+diff --git a/src/device.c b/src/device.c
+index 42153ea..0b14e28 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -3150,6 +3150,48 @@ static void bonding_request_free(struct bonding_req *bonding)
+ 	g_free(bonding);
+ }
+ 
++static void device_cancel_bonding(struct btd_device *device, uint8_t status);
++static void device_remove_stored(struct btd_device *device);
++
++void device_remove1(struct btd_device *device, gboolean remove_stored)
++{
++	DBG("Removing device %s", device->path);
++
++	if (device->bonding) {
++		uint8_t status;
++
++		if (device->bredr_state.connected)
++			status = MGMT_STATUS_DISCONNECTED;
++		else
++			status = MGMT_STATUS_CONNECT_FAILED;
++
++		device_cancel_bonding(device, status);
++	}
++
++	if (device->browse)
++		browse_request_cancel(device->browse);
++
++	g_slist_free(device->pending);
++	device->pending = NULL;
++
++	if (btd_device_is_connected(device)) {
++		if (device->disconn_timer > 0)
++			timeout_remove(device->disconn_timer);
++		disconnect_all(device);
++	}
++
++	if (device->store_id > 0) {
++		g_source_remove(device->store_id);
++		device->store_id = 0;
++
++		if (!remove_stored)
++			store_device_info_cb(device);
++	}
++
++	if (remove_stored)
++		device_remove_stored(device);
++}
++
+ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 								void *data)
+ {
+@@ -3163,14 +3205,25 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 	uint8_t io_cap;
+ 	int err;
+ 
+-	btd_device_set_temporary(device, false);
+-
+ 	if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_INVALID))
+ 		return btd_error_invalid_args(msg);
+ 
+ 	if (device->bonding || device->connect)
+ 		return btd_error_in_progress(msg);
+ 
++	if (device->le_state.paired) {
++		device->disable_auto_connect = TRUE;
++		device_set_auto_connect(device, FALSE);
++		device->le_state.svc_resolved = 0;
++
++		btd_adapter_remove_device1(adapter, device);
++
++		device->disable_auto_connect = FALSE;
++		device_set_auto_connect(device, TRUE);
++	} else {
++		btd_device_set_temporary(device, false);
++	}
++
+ 	/* Only use this selection algorithms when device is combo
+ 	 * chip. Ohterwise, it will use the wrong bearer to establish
+ 	 * a connection if the device is already paired, which will
+@@ -3204,9 +3257,6 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+              }
+         }
+ 
+-	if (state->bonded)
+-		return btd_error_already_exists(msg);
+-
+ 	sender = dbus_message_get_sender(msg);
+ 
+ 	agent = agent_get(sender);
+diff --git a/src/device.h b/src/device.h
+index 910b971..f87b0d4 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -49,6 +49,7 @@ uint16_t btd_device_get_version(struct btd_device *device);
+ const char *btd_device_get_icon(struct btd_device *device);
+ void device_remove_bonding(struct btd_device *device, uint8_t bdaddr_type);
+ void device_remove(struct btd_device *device, gboolean remove_stored);
++void device_remove1(struct btd_device *device, gboolean remove_stored);
+ int device_address_cmp(gconstpointer a, gconstpointer b);
+ int device_bdaddr_cmp(gconstpointer a, gconstpointer b);
+ 
+-- 
+2.30.0
+
