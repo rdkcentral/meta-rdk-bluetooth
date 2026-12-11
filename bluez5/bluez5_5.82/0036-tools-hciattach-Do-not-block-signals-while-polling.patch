@@ -1,0 +1,39 @@
+From 8c37bc3ea16311658199721ae8bfc7a56a70b149 Mon Sep 17 00:00:00 2001
+From: Bharatesha Gouda M Patil <bgoudampatil.ext@libertyglobal.com>
+Date: Fri, 11 Dec 2026 04:15:46 +0000
+Subject: [PATCH] tools/hciattach: Do not block signals while waiting in
+ ppoll()
+
+After the setup, hciattach does not read the UART. It waits in ppoll()
+until the line is closed, and the signal mask passed to ppoll() blocks
+every signal except SIGCHLD, SIGPIPE, SIGTERM, SIGINT and SIGHUP. A
+signal such as SIGABRT or SIGSEGV sent to the process, for example with
+kill -ABRT to get a core dump, stays pending, and no dump is written
+until a SIGTERM arrives.
+
+Pass NULL as the signal mask so that it is not changed during the wait
+and nothing is blocked. The handlers installed with sigaction() are not
+affected.
+
+Upstream-Status: Pending
+Signed-off-by: Bharatesha Gouda M Patil <bgoudampatil.ext@libertyglobal.com>
+---
+ tools/hciattach.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/hciattach.c b/tools/hciattach.c
+index adf79ba..d88ff61 100644
+--- a/tools/hciattach.c
++++ b/tools/hciattach.c
+@@ -1408,7 +1408,7 @@ int main(int argc, char *argv[])
+ 
+ 	while (!__io_canceled) {
+ 		p.revents = 0;
+-		err = ppoll(&p, 1, NULL, &sigs);
++		err = ppoll(&p, 1, NULL, NULL);
+ 		if (err < 0 && errno == EINTR)
+ 			continue;
+ 		if (err)
+-- 
+2.30.0
+
