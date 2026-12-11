@@ -75,6 +75,8 @@ SRC_URI += "file://0001-bluetooth_service_in_generic.patch \
     file://bluez-5.48-074-LLAMA-18285-increase-gatt-notify-pipe-buffer.patch \
     "
 
+SRC_URI += "file://bluez-5.48-075-RDKEVD-10153-xbox-le-alternate-address.patch"
+
 # Removed testtools package as it has a depedncy with python
 PACKAGES:remove = "${PN}-testtools"
 # Add DISTRO_FEATURES:append = ' blueztest' in rdke-distros.inc if we need to add ${PN}-testtools
