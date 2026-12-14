@@ -8,8 +8,8 @@ Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
  lib/mgmt.h    |   9 +
  src/adapter.c |   5 +
  src/adapter.h |   2 +
- src/device.c  | 490 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 4 files changed, 490 insertions(+), 8 deletions(-)
+ src/device.c  | 501 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 509 insertions(+), 8 deletions(-)
 
 diff --git a/lib/mgmt.h b/lib/mgmt.h
 index 0e05179..efed785 100644
@@ -169,7 +169,7 @@ index 72e5479..1a85cec 100644
  	g_free(str);
  
  	g_key_file_free(key_file);
-@@ -650,6 +688,222 @@ static void svc_dev_remove(gpointer user_data)
+@@ -650,6 +688,228 @@ static void svc_dev_remove(gpointer user_data)
  	g_free(cb);
  }
  
@@ -257,9 +257,8 @@ index 72e5479..1a85cec 100644
 +	} else {
 +		err = 0;
 +		device->le_alt_addr = request->enabled;
-+		if (request->enabled)
-+			info("LE random-static address policy active for %s",
-+			     addr);
++		info("LE alternate-address policy for %s is now %s", addr,
++		     request->enabled ? "enabled" : "disabled");
 +	}
 +
 +	request->destroy = NULL;
@@ -283,6 +282,9 @@ index 72e5479..1a85cec 100644
 +		return;
 +
 +	if (device->le_alt_addr == request->enabled) {
++		DBG("LE alternate-address policy for %s already %s; skipping mgmt request",
++		    device_get_path(device),
++		    request->enabled ? "enabled" : "disabled");
 +		device->le_alt_addr_requests =
 +			g_slist_remove(device->le_alt_addr_requests, request);
 +		request->destroy = NULL;
@@ -295,6 +297,8 @@ index 72e5479..1a85cec 100644
 +
 +	mgmt = btd_adapter_get_mgmt(device->adapter);
 +	if (!mgmt) {
++		error("Cannot update LE alternate-address policy for %s: management interface unavailable",
++		      device_get_path(device));
 +		device->le_alt_addr_requests =
 +			g_slist_remove(device->le_alt_addr_requests, request);
 +		request->destroy = NULL;
@@ -310,8 +314,9 @@ index 72e5479..1a85cec 100644
 +	cp.addr.type = device->bdaddr_type;
 +	cp.enabled = request->enabled;
 +
-+	if (request->enabled)
-+		DBG("Requesting LE random-static address policy for %s", device_get_path(device));
++	DBG("Sending LE alternate-address policy %s request for %s",
++	    request->enabled ? "enable" : "disable",
++	    device_get_path(device));
 +
 +	device->le_alt_addr_pending = true;
 +	btd_device_ref(device);
@@ -321,6 +326,9 @@ index 72e5479..1a85cec 100644
 +			le_alt_addr_request_destroy);
 +	if (!id) {
 +		/* Keep the head pending until its destroy callback removes it. */
++		error("Cannot send LE alternate-address policy %s request for %s",
++		      request->enabled ? "enable" : "disable",
++		      device_get_path(device));
 +		request->destroy = NULL;
 +		if (request->callback)
 +			request->callback(device, -EIO, request->user_data);
@@ -379,12 +387,10 @@ index 72e5479..1a85cec 100644
 +	bool enabled = device_wants_le_alt_addr(device);
 +	char addr[18];
 +
-+	if (enabled) {
-+		ba2str(&device->bdaddr, addr);
-+		DBG("Preparing LE random-static address for %s: bonded=%d current=%d pending=%d",
-+		    addr, device->le_alt_addr_bonded, device->le_alt_addr,
-+		    device->le_alt_addr_pending);
-+	}
++	ba2str(&device->bdaddr, addr);
++	DBG("Preparing LE alternate-address policy for %s: desired=%d bonded=%d current=%d pending=%d",
++	    addr, enabled, device->le_alt_addr_bonded, device->le_alt_addr,
++	    device->le_alt_addr_pending);
 +
 +	return device_set_le_alt_addr(device, enabled, callback, user_data);
 +}
@@ -421,7 +427,7 @@ index 72e5479..1a85cec 100644
  	if (device->browse)
  		browse_request_cancel(device->browse);
  
-@@ -1497,7 +1750,35 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
+@@ -1497,7 +1750,34 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
  		return;
  	}
  
@@ -439,9 +445,8 @@ index 72e5479..1a85cec 100644
 +
 +	ba2str(&device->bdaddr, addr);
 +
-+	if (device->le_alt_addr_bonded || device->le_alt_addr)
-+		info("LE random-static auto-connect policy result for %s (error=%d)",
-+		     addr, err);
++	info("LE alternate-address auto-connect policy result for %s: bonded=%d current=%d error=%d",
++	     addr, device->le_alt_addr_bonded, device->le_alt_addr, err);
 +
 +	if (err < 0) {
 +		error("Not enabling auto-connect for %s: alternate-address policy failed (%d)",
@@ -574,7 +579,7 @@ index 72e5479..1a85cec 100644
  	} else {
  		err = adapter_create_bonding(adapter, &device->bdaddr,
  							BDADDR_BREDR, io_cap);
-@@ -3081,6 +3422,22 @@ next:
+@@ -3081,6 +3422,24 @@ next:
  	device->trusted = g_key_file_get_boolean(key_file, "General",
  							"Trusted", NULL);
  
@@ -584,6 +589,8 @@ index 72e5479..1a85cec 100644
 +	device->le_alt_addr_bonded = device->le &&
 +		g_key_file_get_boolean(key_file, "General",
 +					"LEAltAddress", NULL);
++	DBG("Restoring LE alternate-address policy for %s: bonded=%d",
++	    device_get_path(device), device->le_alt_addr_bonded);
 +	if (device->le_alt_addr_bonded)
 +		device_set_le_alt_addr(device, true, NULL, NULL);
 +	else if (device->le && device->name &&
@@ -653,9 +660,9 @@ index 72e5479..1a85cec 100644
 +	g_free(generation);
 +	device->le_alt_addr_connect_pending = false;
 +
-+	if (device->le_alt_addr || device->le_alt_addr_bonded)
-+		info("LE random-static connect policy ready for %s (error=%d)",
-+		     device_get_path(device), err);
++	info("LE alternate-address connect policy ready for %s: bonded=%d current=%d error=%d",
++	     device_get_path(device), device->le_alt_addr_bonded,
++	     device->le_alt_addr, err);
 +
 +	if (err == 0)
 +		device->le_alt_addr_connection =
