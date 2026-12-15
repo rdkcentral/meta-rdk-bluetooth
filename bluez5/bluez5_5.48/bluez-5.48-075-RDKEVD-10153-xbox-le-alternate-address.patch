@@ -1,16 +1,16 @@
-From 92395ef758d38d3033e2e511071f9ca74b151574 Mon Sep 17 00:00:00 2001
-From: Copilot <223556219+Copilot@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 17:56:03 +0000
-Subject: [PATCH] bluez: manage LE alternate address over mgmt
+#########################################################################
+Date: Dec 1, 2026
+Subject: Use the LE alternate address for Xbox controllers
 
-Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
----
- lib/mgmt.h    |   9 +
- src/adapter.c |   5 +
- src/adapter.h |   2 +
- src/device.c  | 501 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 4 files changed, 509 insertions(+), 8 deletions(-)
+The kernel exposes a management command for enabling the derived LE
+alternate address policy per peer. BlueZ enables that policy for Xbox
+Wireless Controllers and persists it for bonds made with the alternate
+address, while leaving existing and unrelated devices unchanged.
 
+Source: COMCAST
+Upstream-Status: Inappropriate [device specific workaround]
+Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
+#########################################################################
 diff --git a/lib/mgmt.h b/lib/mgmt.h
 index 0e05179..efed785 100644
 --- a/lib/mgmt.h
@@ -19,7 +19,7 @@ index 0e05179..efed785 100644
  	uint16_t appearance;
  } __packed;
  
-+#define MGMT_OP_SET_LE_ALT_ADDR		0x0046
++#define MGMT_OP_SET_LE_ALT_ADDR		0xF000
 +struct mgmt_cp_set_le_alt_addr {
 +	struct mgmt_addr_info addr;
 +	uint8_t enabled;
@@ -745,6 +745,3 @@ index 72e5479..1a85cec 100644
  	/* If we're already paired nothing more is needed */
  	if (state->paired)
  		return;
--- 
-2.34.1
-
