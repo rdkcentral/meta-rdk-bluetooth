@@ -1,0 +1,829 @@
+#########################################################################
+Date: Dec 1, 2026
+Subject: Use the LE alternate address for Xbox controllers
+
+The kernel exposes a management command for enabling the derived LE
+alternate address policy per peer. BlueZ enables that policy for Xbox
+Wireless Controllers and persists it for bonds made with the alternate
+address, while leaving existing and unrelated devices unchanged. The code
+is compiled only when BT_XBOX_LE_ALT_ADDR is defined by the build.
+
+Source: COMCAST
+Upstream-Status: Inappropriate [device specific workaround]
+Signed-off-by: Ananth Marimuthu <ananth_marimuthu2@comcast.com>
+#########################################################################
+diff --git a/lib/mgmt.h b/lib/mgmt.h
+index 0e05179..b2f66e3 100644
+--- a/lib/mgmt.h
++++ b/lib/mgmt.h
+@@ -546,6 +546,15 @@ struct mgmt_cp_set_appearance {
+ 	uint16_t appearance;
+ } __packed;
+ 
++#define MGMT_OP_SET_LE_ALT_ADDR		0xF000
++struct mgmt_cp_set_le_alt_addr {
++	struct mgmt_addr_info addr;
++	uint8_t enabled;
++} __packed;
++struct mgmt_rp_set_le_alt_addr {
++	struct mgmt_addr_info addr;
++} __packed;
++
+ #define MGMT_EV_CMD_COMPLETE		0x0001
+ struct mgmt_ev_cmd_complete {
+ 	uint16_t opcode;
+diff --git a/src/adapter.c b/src/adapter.c
+index ddd3e11..82aa960 100755
+--- a/src/adapter.c
++++ b/src/adapter.c
+@@ -331,6 +331,11 @@ uint16_t btd_adapter_get_index(struct btd_adapter *adapter)
+ 	return adapter->dev_id;
+ }
+ 
++struct mgmt *btd_adapter_get_mgmt(struct btd_adapter *adapter)
++{
++	return adapter ? adapter->mgmt : NULL;
++}
++
+ static gboolean process_auth_queue(gpointer user_data);
+ 
+ static void dev_class_changed_callback(uint16_t index, uint16_t length,
+diff --git a/src/adapter.h b/src/adapter.h
+index 8529ec1..12eacc7 100644
+--- a/src/adapter.h
++++ b/src/adapter.h
+@@ -35,10 +35,12 @@
+ 
+ struct btd_adapter;
+ struct btd_device;
++struct mgmt;
+ 
+ struct btd_adapter *btd_adapter_get_default(void);
+ bool btd_adapter_is_default(struct btd_adapter *adapter);
+ uint16_t btd_adapter_get_index(struct btd_adapter *adapter);
++struct mgmt *btd_adapter_get_mgmt(struct btd_adapter *adapter);
+ 
+ typedef void (*adapter_cb) (struct btd_adapter *adapter, gpointer user_data);
+ 
+diff --git a/src/device.c b/src/device.c
+index 72e5479..a05d435 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -57,6 +57,7 @@
+ #include "src/shared/gatt-client.h"
+ #include "src/shared/gatt-server.h"
+ #include "src/shared/ad.h"
++#include "src/shared/mgmt.h"
+ #include "btio/btio.h"
+ #include "lib/mgmt.h"
+ #include "attrib/att.h"
+@@ -94,6 +95,9 @@
+ #endif
+ 
+ #define RSSI_THRESHOLD		8
++#define MICROSOFT_COMPANY_ID	0x0006
++#define GAP_APPEARANCE_GAMEPAD	0x03c4
++#define XBOX_CONTROLLER_NAME	"Xbox Wireless Controller"
+ 
+ #define GATT_PRIM_SVC_UUID_STR "2800"
+ #define GATT_SND_SVC_UUID_STR  "2801"
+@@ -120,11 +124,24 @@ struct bonding_req {
+ 	struct agent *agent;
+ 	struct btd_adapter_pin_cb_iter *cb_iter;
+ 	uint8_t status;
++	bool canceled;
+ 	guint retry_timer;
+ 	struct timespec attempt_start_time;
+ 	long last_attempt_duration_ms;
+ };
+ 
++typedef void (*le_alt_addr_ready_cb)(struct btd_device *device, int err,
++							void *user_data);
++
++struct le_alt_addr_request {
++	struct btd_device *device;
++	bool enabled;
++	bool force;
++	le_alt_addr_ready_cb callback;
++	void *user_data;
++	GDestroyNotify destroy;
++};
++
+ typedef enum {
+ 	AUTH_TYPE_PINCODE,
+ 	AUTH_TYPE_PASSKEY,
+@@ -272,6 +289,14 @@ struct btd_device {
+ 
+ 	GIOChannel	*att_io;
+ 	guint		store_id;
++
++	bool		le_alt_addr;
++	bool		le_alt_addr_bonded;
++	bool		le_alt_addr_connection;
++	bool		le_alt_addr_pending;
++	bool		le_alt_addr_connect_pending;
++	unsigned int	le_alt_addr_connect_generation;
++	GSList		*le_alt_addr_requests;
+ };
+ 
+ static const uint16_t uuid_list[] = {
+@@ -419,6 +444,15 @@ static gboolean store_device_info_cb(gpointer user_data)
+ 		g_key_file_remove_key(key_file, "General", "Appearance", NULL);
+ 	}
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	if (device->le_alt_addr_bonded)
++		g_key_file_set_boolean(key_file, "General", "LEAltAddress",
++					       TRUE);
++	else
++		g_key_file_remove_key(key_file, "General", "LEAltAddress",
++					      NULL);
++#endif
++
+ 	update_technologies(key_file, device);
+ 
+ 	g_key_file_set_boolean(key_file, "General", "Trusted",
+@@ -650,6 +684,363 @@ static void svc_dev_remove(gpointer user_data)
+ 	g_free(cb);
+ }
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++static void find_microsoft_data(void *data, void *user_data)
++{
++	struct bt_ad_manufacturer_data *md = data;
++	bool *found = user_data;
++
++	if (md->manufacturer_id == MICROSOFT_COMPANY_ID)
++		*found = true;
++}
++
++static bool device_is_xbox_controller(struct btd_device *device)
++{
++	bool microsoft = false;
++	char addr[18];
++
++	ba2str(&device->bdaddr, addr);
++
++	if (!device->le || device->appearance != GAP_APPEARANCE_GAMEPAD ||
++							!device->ad) {
++		DBG("%s is not an Xbox candidate: le=%d appearance=0x%04x ad=%d",
++		    addr, device->le, device->appearance, device->ad ? 1 : 0);
++		return false;
++	}
++
++	bt_ad_foreach_manufacturer_data(device->ad, find_microsoft_data,
++								&microsoft);
++	if (!microsoft) {
++		DBG("%s has gamepad appearance but no Microsoft data", addr);
++		return false;
++	}
++
++	/* The name can be absent before active scanning or in reconnect mode.
++	 * Keep the existing-bond exemption strict and require the observed Xbox
++	 * name for a previously unseen controller.
++	 */
++	if (device->name && g_str_equal(device->name, XBOX_CONTROLLER_NAME)) {
++		info("Detected Xbox controller %s (appearance=0x%04x, Microsoft company ID)",
++		     addr, device->appearance);
++		return true;
++	}
++
++	DBG("%s has Microsoft gamepad data but no Xbox name", addr);
++	return false;
++}
++
++static bool le_alt_addr_unsupported;
++
++static void device_process_le_alt_addr_requests(struct btd_device *device);
++
++static void le_alt_addr_request_destroy(void *user_data)
++{
++	struct le_alt_addr_request *request = user_data;
++	struct btd_device *device = request->device;
++
++	device->le_alt_addr_requests =
++			g_slist_remove(device->le_alt_addr_requests, request);
++	device->le_alt_addr_pending = false;
++	if (request->destroy)
++		request->destroy(request->user_data);
++	device_process_le_alt_addr_requests(device);
++	btd_device_unref(device);
++	g_free(request);
++}
++
++static void le_alt_addr_complete(uint8_t status, uint16_t length,
++				 const void *param, void *user_data)
++{
++	struct le_alt_addr_request *request = user_data;
++	const struct mgmt_rp_set_le_alt_addr *rp = param;
++	struct btd_device *device = request->device;
++	int err;
++	char addr[18];
++
++	ba2str(&device->bdaddr, addr);
++
++	if ((status == MGMT_STATUS_UNKNOWN_COMMAND ||
++	     status == MGMT_STATUS_NOT_SUPPORTED ||
++	     status == MGMT_STATUS_INVALID_PARAMS) &&
++	    !le_alt_addr_unsupported) {
++		le_alt_addr_unsupported = true;
++		warn("Kernel cannot provide the LE alternate address policy");
++	}
++
++	if (status == MGMT_STATUS_UNKNOWN_COMMAND ||
++	    status == MGMT_STATUS_NOT_SUPPORTED ||
++	    status == MGMT_STATUS_INVALID_PARAMS) {
++		/* The kernel cannot provide the policy for this device. Carry
++		 * on with the public address, as without the policy.
++		 */
++		warn("LE alternate address unavailable for %s: %s (0x%02x), using the public address",
++		     addr, mgmt_errstr(status), status);
++		device->le_alt_addr = false;
++		err = 0;
++	} else if (status != MGMT_STATUS_SUCCESS ||
++		   length < sizeof(struct mgmt_rp_set_le_alt_addr)) {
++		err = -EIO;
++		error("Unable to %s LE alternate address for %s: status 0x%02x",
++		      request->enabled ? "enable" : "disable", addr, status);
++	} else if (rp->addr.type != device->bdaddr_type ||
++		   bacmp(&rp->addr.bdaddr, &device->bdaddr)) {
++		err = -EPROTO;
++		error("LE alternate address response did not match %s", addr);
++	} else {
++		err = 0;
++		device->le_alt_addr = request->enabled;
++		info("LE alternate-address policy for %s is now %s", addr,
++		     request->enabled ? "enabled" : "disabled");
++	}
++
++	request->destroy = NULL;
++	if (request->callback)
++		request->callback(device, err, request->user_data);
++}
++
++/* Complete the head request without sending it to the kernel */
++static void le_alt_addr_request_finish(struct btd_device *device,
++				       struct le_alt_addr_request *request,
++				       int err)
++{
++	btd_device_ref(device);
++
++	device->le_alt_addr_requests =
++			g_slist_remove(device->le_alt_addr_requests, request);
++	request->destroy = NULL;
++	if (request->callback)
++		request->callback(device, err, request->user_data);
++	g_free(request);
++	device_process_le_alt_addr_requests(device);
++
++	btd_device_unref(device);
++}
++
++static void device_process_le_alt_addr_requests(struct btd_device *device)
++{
++	struct mgmt_cp_set_le_alt_addr cp;
++	struct le_alt_addr_request *request;
++	struct mgmt *mgmt;
++	unsigned int id;
++
++	if (device->le_alt_addr_pending)
++		return;
++
++	request = device->le_alt_addr_requests ?
++			device->le_alt_addr_requests->data : NULL;
++	if (!request)
++		return;
++
++	if (request->enabled && le_alt_addr_unsupported) {
++		DBG("LE alternate-address policy for %s not supported by the kernel; using the public address",
++		    device_get_path(device));
++		le_alt_addr_request_finish(device, request, 0);
++		return;
++	}
++
++	/* A forced request is sent even when the cached state matches, as the
++	 * kernel can drop the policy independently of this cache.
++	 */
++	if (!request->force && device->le_alt_addr == request->enabled) {
++		DBG("LE alternate-address policy for %s already %s; skipping mgmt request",
++		    device_get_path(device),
++		    request->enabled ? "enabled" : "disabled");
++		le_alt_addr_request_finish(device, request, 0);
++		return;
++	}
++
++	mgmt = btd_adapter_get_mgmt(device->adapter);
++	if (!mgmt) {
++		error("Cannot update LE alternate-address policy for %s: management interface unavailable",
++		      device_get_path(device));
++		le_alt_addr_request_finish(device, request, -EIO);
++		return;
++	}
++
++	memset(&cp, 0, sizeof(cp));
++	bacpy(&cp.addr.bdaddr, &device->bdaddr);
++	cp.addr.type = device->bdaddr_type;
++	cp.enabled = request->enabled;
++
++	DBG("Sending LE alternate-address policy %s request for %s",
++	    request->enabled ? "enable" : "disable",
++	    device_get_path(device));
++
++	device->le_alt_addr_pending = true;
++	btd_device_ref(device);
++	id = mgmt_send(mgmt, MGMT_OP_SET_LE_ALT_ADDR,
++			btd_adapter_get_index(device->adapter),
++			sizeof(cp), &cp, le_alt_addr_complete, request,
++			le_alt_addr_request_destroy);
++	if (!id) {
++		/* Keep the head pending until its destroy callback removes it. */
++		error("Cannot send LE alternate-address policy %s request for %s",
++		      request->enabled ? "enable" : "disable",
++		      device_get_path(device));
++		request->destroy = NULL;
++		if (request->callback)
++			request->callback(device, -EIO, request->user_data);
++		le_alt_addr_request_destroy(request);
++	}
++}
++
++static int device_set_le_alt_addr_full(struct btd_device *device, bool enabled,
++				  bool force, le_alt_addr_ready_cb callback,
++				  void *user_data, GDestroyNotify destroy)
++{
++	struct le_alt_addr_request *request;
++
++	request = g_new0(struct le_alt_addr_request, 1);
++	request->device = device;
++	request->enabled = enabled;
++	request->force = force;
++	request->callback = callback;
++	request->user_data = user_data;
++	request->destroy = destroy;
++	device->le_alt_addr_requests =
++			g_slist_append(device->le_alt_addr_requests, request);
++
++	device_process_le_alt_addr_requests(device);
++	return 0;
++}
++
++static int device_set_le_alt_addr(struct btd_device *device, bool enabled,
++				  le_alt_addr_ready_cb callback,
++				  void *user_data)
++{
++	return device_set_le_alt_addr_full(device, enabled, false, callback,
++					   user_data, NULL);
++}
++
++static bool device_wants_le_alt_addr(struct btd_device *device)
++{
++	if (le_alt_addr_unsupported)
++		return false;
++
++	/* Keep the address policy of the active pairing connection until SMP
++	 * completion marks the bond as persistent.
++	 */
++	if (device->le_alt_addr_connection)
++		return true;
++
++	/* The local address cannot be changed on an established link. */
++	if (device->le_state.connected && !device->le_alt_addr_bonded)
++		return false;
++
++	return device->le_alt_addr_bonded ||
++			(!device->le_state.bonded &&
++					device_is_xbox_controller(device));
++}
++
++static int device_prepare_le_alt_addr(struct btd_device *device,
++				      le_alt_addr_ready_cb callback,
++				      void *user_data)
++{
++	bool enabled = device_wants_le_alt_addr(device);
++	char addr[18];
++
++	ba2str(&device->bdaddr, addr);
++	DBG("Preparing LE alternate-address policy for %s: desired=%d bonded=%d current=%d pending=%d",
++	    addr, enabled, device->le_alt_addr_bonded, device->le_alt_addr,
++	    device->le_alt_addr_pending);
++
++	return device_set_le_alt_addr(device, enabled, callback, user_data);
++}
++
++static void device_le_alt_addr_cancel_bonding(struct bonding_req *bonding)
++{
++	bonding->canceled = true;
++}
++
++static void device_le_alt_addr_disconnect(struct btd_device *device)
++{
++	if (device->le_alt_addr_connect_pending) {
++		device->le_alt_addr_connect_generation++;
++		device->le_alt_addr_connect_pending = false;
++	}
++
++	if (!device->le_alt_addr_bonded &&
++	    (device->le_alt_addr || device->le_alt_addr_pending))
++		device_set_le_alt_addr(device, false, NULL, NULL);
++
++	device->le_alt_addr_connection = false;
++}
++
++static void device_le_alt_addr_bonding_free(struct btd_device *device)
++{
++	device->le_alt_addr_connection = false;
++	if (!device->le_alt_addr_bonded)
++		device_set_le_alt_addr(device, false, NULL, NULL);
++}
++
++static void device_le_alt_addr_load(struct btd_device *device,
++				    GKeyFile *key_file)
++{
++	device->le_alt_addr_bonded = device->le &&
++		g_key_file_get_boolean(key_file, "General",
++					"LEAltAddress", NULL);
++
++	if (device->le_alt_addr_bonded)
++		device_set_le_alt_addr(device, true, NULL, NULL);
++}
++
++static void device_le_alt_addr_remove(struct btd_device *device)
++{
++	device->le_alt_addr_bonded = false;
++	device_set_le_alt_addr(device, false, NULL, NULL);
++}
++
++static void device_le_alt_addr_connection_failed(struct btd_device *device)
++{
++	device->le_alt_addr_connection = false;
++}
++
++static void device_le_alt_addr_bonding_complete(struct btd_device *device,
++						 uint8_t bdaddr_type)
++{
++	if (bdaddr_type == BDADDR_BREDR || !device->le_alt_addr ||
++	    !device->le_alt_addr_connection || device->le_alt_addr_bonded) {
++		device->le_alt_addr_connection = false;
++		return;
++	}
++
++	device->le_alt_addr_bonded = true;
++	if (device->store_id > 0) {
++		g_source_remove(device->store_id);
++		device->store_id = 0;
++	}
++	store_device_info_cb(device);
++	device->le_alt_addr_connection = false;
++}
++
++static void auto_connect_policy_ready(struct btd_device *device, int err,
++				      void *user_data)
++{
++	if (err < 0) {
++		device->auto_connect = FALSE;
++		return;
++	}
++
++	if (!device->auto_connect)
++		return;
++
++	adapter_auto_connect_add(device->adapter, device);
++	if (!device->attrib)
++		adapter_connect_list_add(device->adapter, device);
++}
++
++static bool device_le_alt_addr_enable_auto_connect(struct btd_device *device)
++{
++	if (!device_wants_le_alt_addr(device))
++		return false;
++
++	device_set_le_alt_addr_full(device, true, true,
++				    auto_connect_policy_ready, NULL, NULL);
++	return true;
++}
++
++#endif
++
+ static void device_free(gpointer user_data)
+ {
+ 	struct btd_device *device = user_data;
+@@ -1400,6 +1791,9 @@ static void bonding_request_cancel(struct bonding_req *bonding)
+ 	struct btd_device *device = bonding->device;
+ 	struct btd_adapter *adapter = device->adapter;
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	device_le_alt_addr_cancel_bonding(bonding);
++#endif
+ 	adapter_cancel_bonding(adapter, &device->bdaddr, device->bdaddr_type);
+ }
+ 
+@@ -1413,6 +1807,10 @@ void device_request_disconnect(struct btd_device *device, DBusMessage *msg)
+ 	if (device->bonding)
+ 		bonding_request_cancel(device->bonding);
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	device_le_alt_addr_disconnect(device);
++#endif
++
+ 	if (device->browse)
+ 		browse_request_cancel(device->browse);
+ 
+@@ -1497,6 +1895,11 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
+ 		return;
+ 	}
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	if (device_le_alt_addr_enable_auto_connect(device))
++		return;
++#endif
++
+ 	/* Enabling auto connect */
+ 	adapter_auto_connect_add(device->adapter, device);
+ 
+@@ -1925,6 +2328,28 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
+ 		if (dev->le_state.connected)
+ 			return dbus_message_new_method_return(msg);
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++		if (device_wants_le_alt_addr(dev)) {
++			if (dev->connect)
++				return btd_error_in_progress(msg);
++
++			dev->connect = dbus_message_ref(msg);
++			btd_device_set_temporary(dev, false);
++			if (dev->disable_auto_connect) {
++				dev->disable_auto_connect = FALSE;
++				device_set_auto_connect(dev, TRUE);
++			}
++
++			err = device_connect_le(dev);
++			if (err < 0) {
++				dbus_message_unref(dev->connect);
++				dev->connect = NULL;
++				return btd_error_failed(msg, strerror(-err));
++			}
++			return NULL;
++		}
++#endif
++
+ 		btd_device_set_temporary(dev, false);
+ 
+ 		if (dev->disable_auto_connect) {
+@@ -2484,12 +2909,81 @@ static void bonding_request_free(struct bonding_req *bonding)
+ 	if (bonding->retry_timer)
+ 		g_source_remove(bonding->retry_timer);
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	if (bonding->device) {
++		device_le_alt_addr_bonding_free(bonding->device);
++		bonding->device->bonding = NULL;
++	}
++#else
+ 	if (bonding->device)
+ 		bonding->device->bonding = NULL;
++#endif
+ 
+ 	g_free(bonding);
+ }
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++struct pair_alt_addr_data {
++	uint8_t io_cap;
++	struct bonding_req *bonding;
++};
++
++static void pair_alt_addr_ready(struct btd_device *device, int err,
++				void *user_data)
++{
++	struct pair_alt_addr_data *data = user_data;
++	DBusMessage *reply;
++
++	if (device->bonding != data->bonding || data->bonding->canceled) {
++		DBG("LE alternate-address setup completed for canceled pairing of %s",
++		    device_get_path(device));
++		g_free(data);
++		return;
++	}
++
++	if (err == 0) {
++		device->le_alt_addr_connection = device->le_alt_addr &&
++					device_wants_le_alt_addr(device);
++		err = adapter_create_bonding(device->adapter, &device->bdaddr,
++					     device->bdaddr_type, data->io_cap);
++		g_free(data);
++		if (err == 0)
++			return;
++	} else {
++		g_free(data);
++	}
++
++	error("Cannot start LE pairing for %s: alternate-address policy failed: %s (%d)",
++	      device_get_path(device), strerror(-err), -err);
++
++	if (device->bonding) {
++		reply = btd_error_failed(device->bonding->msg, strerror(-err));
++		g_dbus_send_message(dbus_conn, reply);
++		bonding_request_cancel(device->bonding);
++		bonding_request_free(device->bonding);
++	}
++}
++
++static bool device_le_alt_addr_prepare_pair(struct btd_device *device,
++					    uint8_t io_cap, int *err)
++{
++	struct pair_alt_addr_data *data;
++	bool enabled = device_wants_le_alt_addr(device);
++
++	if (!enabled)
++		return false;
++
++	data = g_new0(struct pair_alt_addr_data, 1);
++	data->io_cap = io_cap;
++	data->bonding = device->bonding;
++	*err = device_set_le_alt_addr_full(device, enabled, enabled,
++					   pair_alt_addr_ready, data, g_free);
++	if (*err < 0)
++		g_free(data);
++	return true;
++}
++#endif
++
+ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 								void *data)
+ {
+@@ -2563,6 +3057,13 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 		if (!state->connected && btd_le_connect_before_pairing())
+ 			err = device_connect_le(device);
+ 		else
++#ifdef BT_XBOX_LE_ALT_ADDR
++		if (!state->connected &&
++		    device_le_alt_addr_prepare_pair(device, io_cap, &err)) {
++			if (err == 0)
++				return NULL;
++		} else
++#endif
+ 			err = adapter_create_bonding(adapter, &device->bdaddr,
+ 							device->bdaddr_type,
+ 							io_cap);
+@@ -3081,6 +3582,10 @@ next:
+ 	device->trusted = g_key_file_get_boolean(key_file, "General",
+ 							"Trusted", NULL);
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	device_le_alt_addr_load(device, key_file);
++#endif
++
+ 	/* Load device blocked */
+ 	blocked = g_key_file_get_boolean(key_file, "General", "Blocked", NULL);
+ 	if (blocked)
+@@ -4165,6 +4670,10 @@ static void device_remove_stored(struct btd_device *device)
+ 							device->bdaddr_type);
+ 	}
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	device_le_alt_addr_remove(device);
++#endif
++
+ 	device->bredr_state.paired = false;
+ 	device->le_state.paired = false;
+ 
+@@ -5134,6 +5643,9 @@ static void att_connect_cb(GIOChannel *io, GError *gerr, gpointer user_data)
+ 					device->bdaddr_type, io_cap);
+ done:
+ 	if (device->bonding && err < 0) {
++#ifdef BT_XBOX_LE_ALT_ADDR
++		device_le_alt_addr_connection_failed(device);
++#endif
+ 		reply = btd_error_failed(device->bonding->msg, strerror(-err));
+ 		g_dbus_send_message(dbus_conn, reply);
+ 		bonding_request_cancel(device->bonding);
+@@ -5156,7 +5668,7 @@ done:
+ 	}
+ }
+ 
+-int device_connect_le(struct btd_device *dev)
++static int device_connect_le_now(struct btd_device *dev)
+ {
+ 	struct btd_adapter *adapter = dev->adapter;
+ 	BtIOSecLevel sec_level;
+@@ -5195,6 +5707,9 @@ int device_connect_le(struct btd_device *dev)
+ 			BT_IO_OPT_INVALID);
+ 
+ 	if (io == NULL) {
++#ifdef BT_XBOX_LE_ALT_ADDR
++		device_le_alt_addr_connection_failed(dev);
++#endif
+ 		if (dev->bonding) {
+ 			DBusMessage *reply = btd_error_failed(
+ 					dev->bonding->msg, gerr->message);
+@@ -5215,6 +5730,99 @@ int device_connect_le(struct btd_device *dev)
+ 	return 0;
+ }
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++static void le_connect_policy_ready(struct btd_device *device, int err,
++				    void *user_data)
++{
++	unsigned int *generation = user_data;
++	DBusMessage *reply;
++
++	if (!device->le_alt_addr_connect_pending ||
++	    *generation != device->le_alt_addr_connect_generation) {
++		DBG("Ignoring stale LE connection-policy result for %s",
++		    device_get_path(device));
++		g_free(generation);
++		return;
++	}
++
++	g_free(generation);
++	device->le_alt_addr_connect_pending = false;
++
++	info("LE alternate-address connect policy ready for %s: bonded=%d current=%d error=%d",
++	     device_get_path(device), device->le_alt_addr_bonded,
++	     device->le_alt_addr, err);
++
++	if (err == 0)
++		device->le_alt_addr_connection = device->le_alt_addr &&
++					device_wants_le_alt_addr(device);
++	if (err == 0)
++		err = device_connect_le_now(device);
++	if (err == 0)
++		return;
++
++	error("LE connection to %s failed before ATT setup: %s (%d)",
++	      device_get_path(device), strerror(-err), -err);
++
++	if (device->connect) {
++		reply = btd_error_failed(device->connect, strerror(-err));
++		g_dbus_send_message(dbus_conn, reply);
++		dbus_message_unref(device->connect);
++		device->connect = NULL;
++	}
++
++	if (device->bonding) {
++		reply = btd_error_failed(device->bonding->msg,
++					 strerror(-err));
++		g_dbus_send_message(dbus_conn, reply);
++		bonding_request_cancel(device->bonding);
++		bonding_request_free(device->bonding);
++	}
++}
++
++static int device_le_alt_addr_connect(struct btd_device *device)
++{
++	unsigned int *generation;
++	bool enabled;
++
++	if (device->le_alt_addr_connect_pending)
++		return 0;
++
++	enabled = device_wants_le_alt_addr(device);
++	if (!enabled && !device->le_alt_addr &&
++	    !device->le_alt_addr_pending) {
++		device->le_alt_addr_connection = false;
++		return -EAGAIN;
++	}
++
++	device->le_alt_addr_connect_pending = true;
++	generation = g_new(unsigned int, 1);
++	*generation = ++device->le_alt_addr_connect_generation;
++	return device_set_le_alt_addr_full(device, enabled, enabled,
++					   le_connect_policy_ready,
++					   generation, g_free);
++}
++
++#else
++static int device_le_alt_addr_connect(struct btd_device *device)
++{
++	return -EAGAIN;
++}
++#endif
++
++int device_connect_le(struct btd_device *device)
++{
++	int err;
++
++	if (device->att_io)
++		return -EALREADY;
++
++	err = device_le_alt_addr_connect(device);
++	if (err != -EAGAIN)
++		return err;
++
++	return device_connect_le_now(device);
++}
++
+ static struct browse_req *browse_request_new(struct btd_device *device,
+ 							uint8_t type,
+ 							DBusMessage *msg)
+@@ -5692,6 +6300,10 @@ void device_bonding_complete(struct btd_device *device, uint8_t bdaddr_type,
+ 
+ 	device_auth_req_free(device);
+ 
++#ifdef BT_XBOX_LE_ALT_ADDR
++	device_le_alt_addr_bonding_complete(device, bdaddr_type);
++#endif
++
+ 	/* If we're already paired nothing more is needed */
+ 	if (state->paired)
+ 		return;
