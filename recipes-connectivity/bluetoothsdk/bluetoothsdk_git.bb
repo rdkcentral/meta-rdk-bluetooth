@@ -4,8 +4,8 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=175792518e4ac015ab6696d16c4f607e"
 
 DEPENDS = "cmake-native breakpad breakpad-wrapper bluez5 glib-2.0 sdbus-c++ pipewire wireplumber"
 RDEPENDS:${PN} = "bluez5 sdbus-c++ pipewire wireplumber"
-SRC_URI = "git://github.com/rdkcentral/bluetooth-sdk.git;protocol=https;branch=develop"
-SRCREV = "0016f819a2a515d0180f6a2bd83c317ce2973f13"
+SRC_URI = "git://github.com/rdkcentral/bluetooth-sdk.git;protocol=https;branch=RDKEVD-11125"
+SRCREV = "4d2e5a5c906edbec4018526395809c48b872b050"
 S = "${WORKDIR}/git"
 
 CFLAGS:append = " -I${STAGING_INCDIR} "
