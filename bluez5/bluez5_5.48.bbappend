@@ -77,6 +77,8 @@ SRC_URI += "file://0001-bluetooth_service_in_generic.patch \
 
 SRC_URI += "file://bluez-5.48-075-RDKEVD-10153-xbox-le-alternate-address.patch"
 
+CFLAGS:append = "${@bb.utils.contains('DISTRO_FEATURES', 'xbox_le_alt_addr', ' -DBT_XBOX_LE_ALT_ADDR', '', d)}"
+
 # Removed testtools package as it has a depedncy with python
 PACKAGES:remove = "${PN}-testtools"
 # Add DISTRO_FEATURES:append = ' blueztest' in rdke-distros.inc if we need to add ${PN}-testtools
