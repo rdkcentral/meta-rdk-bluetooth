@@ -1,0 +1,180 @@
+Index: bluez-5.48/profiles/audio/a2dp.c
+===================================================================
+--- bluez-5.48.orig/profiles/audio/a2dp.c
++++ bluez-5.48/profiles/audio/a2dp.c
+@@ -98,6 +98,7 @@ struct a2dp_setup {
+ 	struct avdtp_remote_sep *rsep;
+ 	struct avdtp_stream *stream;
+ 	struct avdtp_error *err;
++        struct avdtp_error error_storage;
+ 	avdtp_set_configuration_cb setconf_cb;
+ 	GSList *seps;
+ 	GSList *caps;
+@@ -214,6 +215,25 @@ static void setup_cb_free(struct a2dp_se
+ 	g_free(cb);
+ }
+ 
++static void setup_set_error(struct a2dp_setup *setup,
++			const struct avdtp_error *err)
++{
++        if(!setup) {
++	        DBG("setup is null");
++                return;
++        }
++
++        if (!err) {
++                setup->err = NULL;
++                return;
++        }
++
++        setup->error_storage = *err;
++        setup->err = &setup->error_storage;
++
++        DBG("err is set using setup_set_error");
++}
++
+ static void finalize_setup_errno(struct a2dp_setup *s, int err,
+ 					GSourceFunc cb1, ...)
+ {
+@@ -223,7 +243,7 @@ static void finalize_setup_errno(struct
+ 
+ 	if (err < 0) {
+ 		avdtp_error_init(&avdtp_err, AVDTP_ERRNO, -err);
+-		s->err = &avdtp_err;
++                setup_set_error(s, &avdtp_err);
+ 	}
+ 
+ 	va_start(args, cb1);
+@@ -493,6 +513,11 @@ static gboolean auto_config(gpointer dat
+ 	struct btd_device *dev = NULL;
+ 	struct btd_service *service;
+ 
++        if(!setup) {
++                error("setup is NULL in auto_config");
++                return FALSE;
++        }
++
+ 	/* Check if configuration was aborted */
+ 	if (setup->sep->stream == NULL)
+ 		return FALSE;
+@@ -514,15 +539,17 @@ static gboolean auto_config(gpointer dat
+ 	}
+ 
+ done:
++
+ 	if (setup->setconf_cb)
+ 		setup->setconf_cb(setup->session, setup->stream, setup->err);
+ 
+ 	finalize_config(setup);
+ 
+-	if (setup->err) {
+-		g_free(setup->err);
+-		setup->err = NULL;
+-	}
++        DBG("setup->err is going to be NULL now");
++
++	setup->err = NULL;
++
++        DBG("setup->ref is : %d", setup->ref);
+ 
+ 	setup_unref(setup);
+ 
+@@ -532,7 +559,7 @@ done:
+ static void endpoint_setconf_cb(struct a2dp_setup *setup, gboolean ret)
+ {
+ 	if (ret == FALSE) {
+-		setup->err = g_new(struct avdtp_error, 1);
++		setup->err = &setup->error_storage;
+ 		avdtp_error_init(setup->err, AVDTP_MEDIA_CODEC,
+ 					AVDTP_UNSUPPORTED_CONFIGURATION);
+ 	}
+@@ -607,7 +634,7 @@ static gboolean endpoint_setconf_ind(str
+ 
+ 		if (cap->category == AVDTP_DELAY_REPORTING &&
+ 					!a2dp_sep->delay_reporting) {
+-			setup->err = g_new(struct avdtp_error, 1);
++			setup->err = &setup->error_storage;
+ 			avdtp_error_init(setup->err, AVDTP_DELAY_REPORTING,
+ 					AVDTP_UNSUPPORTED_CONFIGURATION);
+ 			goto done;
+@@ -619,7 +646,7 @@ static gboolean endpoint_setconf_ind(str
+ 		codec = (struct avdtp_media_codec_capability *) cap->data;
+ 
+ 		if (codec->media_codec_type != a2dp_sep->codec) {
+-			setup->err = g_new(struct avdtp_error, 1);
++			setup->err = &setup->error_storage;
+ 			avdtp_error_init(setup->err, AVDTP_MEDIA_CODEC,
+ 					AVDTP_UNSUPPORTED_CONFIGURATION);
+ 			goto done;
+@@ -635,7 +662,7 @@ static gboolean endpoint_setconf_ind(str
+ 			return TRUE;
+ 
+ 		setup_unref(setup);
+-		setup->err = g_new(struct avdtp_error, 1);
++		setup->err = &setup->error_storage;
+ 		avdtp_error_init(setup->err, AVDTP_MEDIA_CODEC,
+ 					AVDTP_UNSUPPORTED_CONFIGURATION);
+ 		break;
+@@ -736,7 +763,7 @@ static void setconf_cfm(struct avdtp *se
+ 	if (err) {
+ 		if (setup) {
+ 			setup_ref(setup);
+-			setup->err = err;
++                        setup_set_error(setup, err);
+ 			finalize_config(setup);
+ 			setup->err = NULL;
+ 			setup_unref(setup);
+@@ -864,7 +891,7 @@ static void open_cfm(struct avdtp *sessi
+ 
+ 	if (err) {
+ 		setup->stream = NULL;
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 		if (setup->start)
+ 			finalize_resume(setup);
+ 	}
+@@ -938,7 +965,7 @@ static void start_cfm(struct avdtp *sess
+ 
+ 	if (err) {
+ 		setup->stream = NULL;
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 	}
+ 
+ 	finalize_resume(setup);
+@@ -1017,7 +1044,7 @@ static void suspend_cfm(struct avdtp *se
+ 
+ 	if (err) {
+ 		setup->stream = NULL;
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 	}
+ 
+ 	finalize_suspend(setup);
+@@ -1129,7 +1156,7 @@ static void close_cfm(struct avdtp *sess
+ 
+ 	if (err) {
+ 		setup->stream = NULL;
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 		finalize_config(setup);
+ 		return;
+ 	}
+@@ -1239,7 +1266,7 @@ static void reconf_cfm(struct avdtp *ses
+ 
+ 	if (err) {
+ 		setup->stream = NULL;
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 	}
+ 
+ 	finalize_config(setup);
+@@ -1984,7 +2011,7 @@ static void discover_cb(struct avdtp *se
+ 
+ 	setup->seps = seps;
+ 	if (err)
+-		setup->err = err;
++                setup_set_error(setup, err);
+ 
+ 	finalize_discover(setup);
+ }
