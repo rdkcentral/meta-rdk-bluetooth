@@ -95,8 +95,8 @@ struct data {
     atomic_uint_least64_t silence_bytes;
     atomic_uint_least64_t silence_chunks;
 
-    /* Debug: optional raw PCM dump of what the HAL delivers into the ring
-     * buffer (mirrors btmgr's audio-capture-*.txt dump). Enabled by the
+    /* Debug: optional PCM dump of what the HAL delivers into the ring
+     * buffer, in btmgr's audio-capture-*.txt format. Enabled by the
      * RMFAUDIOCAP_DUMP_FILE env var. Only touched from buffer_ready_callback
      * (HAL thread) and from main() during setup/teardown. */
     FILE *dump_fp;
@@ -173,6 +173,28 @@ static uint32_t rac_format_to_bytes_per_sample(racFormat format)
     }
 }
 
+/* Write one HAL buffer in btmgr's audio-capture-*.txt format:
+ * "<sec>.<usec>: b0, b1, ..., \n" with each byte as a signed decimal. */
+static void dump_txt_write(FILE *fp, const void *buffer, unsigned int size)
+{
+    const signed char *p = buffer;
+    char line[4096];
+    size_t n = 0;
+    struct timespec rt;
+
+    clock_gettime(CLOCK_REALTIME, &rt);
+    fprintf(fp, "%lld.%06ld: ", (long long)rt.tv_sec, rt.tv_nsec / 1000);
+    for (unsigned int i = 0; i < size; i++) {
+        if (n > sizeof(line) - 8) {
+            fwrite(line, 1, n, fp);
+            n = 0;
+        }
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "%d, ", p[i]);
+    }
+    line[n++] = '\n';
+    fwrite(line, 1, n, fp);
+}
+
 /* RMF Audio Capture buffer ready callback */
 static rmf_Error buffer_ready_callback(void *cbBufferReadyParm, void *AudioCaptureBuffer, unsigned int AudioCaptureBufferSize)
 {
@@ -225,12 +247,13 @@ static rmf_Error buffer_ready_callback(void *cbBufferReadyParm, void *AudioCaptu
         }
     }
 
-    /* Optional raw PCM dump of what the HAL delivered. Same idea as btmgr's
-     * audio-capture-*.txt dump, used to confirm whether shutter originates
+    /* Optional PCM dump of what the HAL delivered, in btmgr's
+     * audio-capture-*.txt format with a CLOCK_REALTIME timestamp per callback
+     * (aligns with HCI captures in debug_python_scripts). Used to confirm whether shutter originates
      * at the capture source. Callback runs on the HAL thread (not the
      * PipeWire RT thread), so fwrite() here is acceptable for debug builds. */
     if (data->dump_fp) {
-        fwrite(AudioCaptureBuffer, 1, AudioCaptureBufferSize, data->dump_fp);
+        dump_txt_write(data->dump_fp, AudioCaptureBuffer, AudioCaptureBufferSize);
     }
 
     /* Cheap HAL-silence detector: check 3 sample points (start, middle, end)
@@ -380,7 +403,7 @@ static void on_stats_timer(void *userdata, uint64_t expirations)
             overflows, underruns,
             cbs, bytes, STATS_REPORT_INTERVAL_S);
 
-    /* Flush the raw PCM dump from the main loop (non-RT, non-HAL). This keeps
+    /* Flush the PCM dump from the main loop (non-RT, non-HAL). This keeps
      * the file on disk up to date roughly every STATS_REPORT_INTERVAL_S so a
      * kill -9 loses at most one interval of data, without paying the syscall
      * cost on every HAL callback (which is what _IONBF would have done). */
@@ -678,14 +701,14 @@ int main(int argc, char *argv[])
         settings.delayCompensation_ms = delay_ms;
     }
 
-    /* Optional raw PCM dump: if RMFAUDIOCAP_DUMP_FILE is set, open the file
+    /* Optional PCM dump (btmgr text format): if RMFAUDIOCAP_DUMP_FILE is set, open the file
      * before starting capture so buffer_ready_callback can append into it.
      * This mirrors the debug dump in btmgr's audiocap path and lets us prove
      * whether shutter comes from the source or from the PipeWire consumer. */
     {
         const char *dump_path = getenv("RMFAUDIOCAP_DUMP_FILE");
         if (dump_path && dump_path[0] != '\0') {
-            data.dump_fp = fopen(dump_path, "wb");
+            data.dump_fp = fopen(dump_path, "w");
             if (data.dump_fp) {
                 /* Use default full buffering (do NOT force _IONBF): unbuffered
                  * writes make every buffer_ready_callback do a write() syscall
@@ -693,7 +716,7 @@ int main(int argc, char *argv[])
                  * ring underruns on the consumer side. The stats timer below
                  * calls fflush() periodically from the main loop, so the file
                  * stays reasonably up-to-date without touching the HAL path. */
-                fprintf(stdout, "Raw PCM dump enabled -> %s (format=%d, rate=%u, ch=%u, stride=%u)\n",
+                fprintf(stdout, "btmgr-format PCM dump enabled -> %s (format=%d, rate=%u, ch=%u, stride=%u)\n",
                         dump_path, data.format, data.rate, data.channels, data.ring_stride);
             } else {
                 fprintf(stderr, "Failed to open dump file '%s': %s\n", dump_path, strerror(errno));
@@ -755,7 +778,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Failed to stop RMF Audio Capture: %d\n", err);
     }
 
-    /* Close the raw PCM dump, if it was opened. Must happen after Stop() so
+    /* Close the PCM dump, if it was opened. Must happen after Stop() so
      * we don't race with a late buffer_ready_callback still writing to it. */
     if (data.dump_fp) {
         fclose(data.dump_fp);
