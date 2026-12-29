@@ -20,8 +20,6 @@ SRC_URI = "git://gitlab.freedesktop.org/pipewire/wireplumber.git;branch=master;p
            file://wireplumber_sandbox_allow_os_execute.patch \
            "
 
-S = "${WORKDIR}/git"
-
 inherit meson pkgconfig gobject-introspection systemd logrotate_config
 
 GIR_MESON_ENABLE_FLAG = 'enabled'
@@ -57,7 +55,7 @@ WP_MODULE_SUBDIR = "wireplumber-0.5"
 
 add_custom_lua_config_scripts() {
     install -d ${D}${datadir}/wireplumber/main.lua.d
-    install -m 0644 ${WORKDIR}/90-OE-disable-session-dbus-dependent-features.lua ${D}${datadir}/wireplumber/main.lua.d/
+    install -m 0644 ${UNPACKDIR}/90-OE-disable-session-dbus-dependent-features.lua ${D}${datadir}/wireplumber/main.lua.d/
 }
 
 do_install[postfuncs] += "add_custom_lua_config_scripts"

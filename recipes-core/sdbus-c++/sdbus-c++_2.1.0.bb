@@ -27,8 +27,6 @@ EXTRA_OECMAKE = "-DBUILD_CODE_GEN=ON \
                  -DBUILD_DOXYGEN_DOC=OFF \
                  -DSDBUSCPP_BUILD_LIBSYSTEMD=OFF"
 
-S = "${WORKDIR}/git"
-
 FILES:${PN}:remove = "${sysconfdir}"
 FILES:${PN}-ptest += "${sysconfdir}/dbus-1/system.d/"
 FILES:${PN}-ptest += "${libdir}/${BPN}/tests"
