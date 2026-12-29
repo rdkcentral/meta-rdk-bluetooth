@@ -8,6 +8,7 @@ PartOf=pipewire.service
 Type=simple
 Environment=PIPEWIRE_RUNTIME_DIR=/tmp/pipewire
 Environment=RMFAUDIOCAP_PIPEWIRE_LATENCY_OVERRIDE=20
+Environment=RMFAUDIOCAP_DUMP_FILE=/opt/logs/audio-capture-new.txt
 ExecStart=/usr/bin/rmf-audio-capture-source
 Restart=on-failure
 RestartSec=5
