@@ -21,7 +21,6 @@ EXTRA_OECONF:append:client += " --localstatedir=/opt/secure"
 
 EXTRA_OECONF:append:broadband += " --localstatedir=/opt/secure"
 
-PACKAGECONFIG:append = " experimental"
 EXTRA_OECONF += " --with-systemdsystemunitdir=${systemd_unitdir}/system"
 
 RDEPENDS:${PN} += "${PN}-noinst-tools"

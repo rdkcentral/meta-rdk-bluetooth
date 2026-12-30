@@ -1,0 +1,80 @@
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Subject: [PATCH] Fix function declarations for GCC 15
+
+Readline 5.2 exposes the variadic rl_message prototype only when
+USE_VARARGS and PREFER_STDARG are defined. Otherwise its empty parameter
+list is interpreted as taking no arguments under C23, the GCC 15 default.
+Select the proper prototype in both readline callers.
+
+Include sys/sendfile.h to declare sendfile used by device.c.
+Declare the vendor uhid_destroy helper before bt_hog_detach calls it.
+Include the GATT database header for the vendor HID service lookup.
+
+Upstream-Status: Inappropriate [compatibility with legacy BlueZ and readline]
+Signed-off-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ profiles/input/hog-lib.c | 2 ++
+ profiles/input/hog.c     | 1 +
+ src/device.c             | 1 +
+ src/shared/shell.c       | 2 ++
+ tools/btmgmt.c           | 2 ++
+ 5 files changed, 8 insertions(+)
+
+diff --git a/profiles/input/hog-lib.c b/profiles/input/hog-lib.c
+--- a/profiles/input/hog-lib.c
++++ b/profiles/input/hog-lib.c
+@@ -60,6 +60,8 @@
+ #include "profiles/battery/bas.h"
+ #include "profiles/input/hog-lib.h"
+ 
++void uhid_destroy(struct bt_hog *hog);
++
+ #define HOG_UUID		"00001812-0000-1000-8000-00805f9b34fb"
+ #define HOG_UUID16		0x1812
+ 
+diff --git a/profiles/input/hog.c b/profiles/input/hog.c
+--- a/profiles/input/hog.c
++++ b/profiles/input/hog.c
+@@ -50,6 +50,7 @@
+ #include "src/shared/uhid.h"
+ #include "src/shared/queue.h"
+ #include "src/shared/att.h"
++#include "src/shared/gatt-db.h"
+ #include "src/shared/gatt-client.h"
+ #include "src/plugin.h"
+ 
+diff --git a/src/device.c b/src/device.c
+--- a/src/device.c
++++ b/src/device.c
+@@ -39,6 +39,7 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <sys/sendfile.h>
+ 
+ #include <dbus/dbus.h>
+ 
+diff --git a/src/shared/shell.c b/src/shared/shell.c
+--- a/src/shared/shell.c
++++ b/src/shared/shell.c
+@@ -36,6 +36,8 @@
+ #include <wordexp.h>
+ #include <getopt.h>
+ 
++#define USE_VARARGS
++#define PREFER_STDARG
+ #include <readline/readline.h>
+ #include <readline/history.h>
+ #include <glib.h>
+diff --git a/tools/btmgmt.c b/tools/btmgmt.c
+--- a/tools/btmgmt.c
++++ b/tools/btmgmt.c
+@@ -41,6 +41,8 @@
+ #include <wordexp.h>
+ #include <ctype.h>
+ 
++#define USE_VARARGS
++#define PREFER_STDARG
+ #include <readline/readline.h>
+ #include <readline/history.h>
+ 
